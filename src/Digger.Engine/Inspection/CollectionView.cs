@@ -33,13 +33,13 @@ internal static class CollectionView
                 or "System.Collections.Generic.Dictionary" or "System.Collections.Generic.HashSet" or "System.Collections.Generic.LinkedList"
                 or "System.Collections.Immutable.ImmutableArray":
                 var count = TryGetCount(value, handle) ?? ImmutableArrayLength(value, handle) ?? 0;
-                return new LazyContainer(() => Items(inspector, source, handle.Name, evaluateName, thread), count);
+                return new LazyContainer(() => Items(inspector, source, handle.Name, evaluateName, thread), count, namedCount: 1);
             default:
                 // Other framework collections (ConcurrentDictionary, ImmutableList, SortedSet, ...):
                 // enumerate them, with the raw fields one level down.
                 if (thread is not null && IsFrameworkType(handle.Name) && inspector.IsEnumerable(value))
                 {
-                    return new LazyContainer(() => ResultsThenRaw(inspector, source, evaluateName, thread), 0);
+                    return new LazyContainer(() => ResultsThenRaw(inspector, source, evaluateName, thread), 0, namedCount: 1);
                 }
 
                 return null;
@@ -337,8 +337,12 @@ internal sealed class ResultsViewContainer(ValueInspector inspector, IValueSourc
 
     public int IndexedCount => 0;
 
-    public IEnumerable<NamedValue> GetChildren(int start, int count)
+    public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All)
     {
+        if (filter == VariableFilter.Named)
+        {
+            yield break;
+        }
         var getEnumerator = inspector.GetCoreLibFunction("System.Collections.IEnumerable", "GetEnumerator", 0);
         var moveNext = inspector.GetCoreLibFunction("System.Collections.IEnumerator", "MoveNext", 0);
         var current = inspector.GetCoreLibFunction("System.Collections.IEnumerator", "get_Current", 0);

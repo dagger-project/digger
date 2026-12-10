@@ -222,17 +222,22 @@ To attach, use the **Attach** tab of Zed's new debug session dialog and pick a p
 
 ### Neovim (nvim-dap)
 
+Digger ships a ready-to-use `nvim-dap` plugin in [`editors/neovim`](editors/neovim) with
+auto-build project launches, `launchSettings.json` profile selection, test debugging
+(Microsoft.Testing.Platform and VSTest), a `.NET`-only attach picker (`digger ps --json`),
+`:DiggerTasks`, `:DiggerStepInTarget`, and `:DiggerGoto`.
+
+For a minimal manual setup without the plugin:
+
 ```lua
 local dap = require("dap")
 dap.adapters.digger = { type = "executable", command = "digger", args = { "dap" } }
 dap.configurations.cs = {
   {
     type = "digger",
-    name = "Launch",
+    name = "Launch project",
     request = "launch",
-    program = function()
-      return vim.fn.input("Path to dll: ", vim.fn.getcwd() .. "/bin/Debug/", "file")
-    end,
+    project = "${workspaceFolder}", -- auto-builds and resolves the output .dll
   },
   { type = "digger", name = "Attach", request = "attach", processId = require("dap.utils").pick_process },
 }

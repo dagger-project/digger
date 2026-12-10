@@ -58,6 +58,29 @@ public sealed class SymbolTests : IDisposable
     }
 
     [Fact]
+    public void ColumnBreakpointOnLambdaBindsToLambda()
+    {
+        var line = LineOf("numbers.Select(n => n * number)");
+        var locations = Symbols.GetBreakpointLocations(_source, line, line);
+        Assert.True(locations.Count >= 2);
+        var lambdaColumn = locations[^1].StartColumn;
+        var resolution = Symbols.ResolveBreakpoint(_source, line, lambdaColumn)!;
+        var target = Assert.Single(resolution.Targets);
+        Assert.StartsWith("<Main>b__", _module.GetMethodName(target.MethodToken), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GetCallsInRange_FindsMethodCallInStatement()
+    {
+        var line = LineOf("step into here");
+        var resolution = Symbols.ResolveBreakpoint(_source, line)!;
+        var target = Assert.Single(resolution.Targets);
+        var (start, end) = Symbols.GetStepRange(target.MethodToken, target.ILOffset, uint.MaxValue);
+        var calls = _module.GetCallsInRange(target.MethodToken, start, end);
+        Assert.Contains(calls, c => c.Label.EndsWith("Add", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void LineInsideMultiLineLambdaBindsToTheLambda()
     {
         var line = LineOf("inside package callback");

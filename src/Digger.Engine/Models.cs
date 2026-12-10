@@ -114,6 +114,12 @@ public sealed record CompletionView(string Label, string Type, int Start, int Le
 /// <summary>A place "set next statement" can move to.</summary>
 public sealed record GotoTargetView(int Id, int Line, int Column, int EndLine, int EndColumn);
 
+/// <summary>A column-accurate location on a line where a breakpoint can bind.</summary>
+public sealed record BreakpointLocationView(int Line, int Column, int EndLine, int EndColumn);
+
+/// <summary>A call inside the current statement that <c>stepIn</c> can target.</summary>
+public sealed record StepInTargetView(int Id, string Label, int Line, int Column, int EndLine, int EndColumn);
+
 public sealed record ModuleView(string Id, string Name, string Path)
 {
     public bool IsOptimized { get; init; }

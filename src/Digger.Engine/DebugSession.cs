@@ -57,8 +57,11 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
     private int _lastStoppedThreadId;
     private bool _othersFrozen;
     private readonly List<GotoTarget> _gotoTargets = [];
+    private readonly List<StepInTargetEntry> _stepInTargets = [];
 
     private sealed record GotoTarget(int ThreadId, uint MethodToken, uint Offset);
+
+    private sealed record StepInTargetEntry(uint CallOffset, bool HasEarlierCalls);
     private string _lastExceptionBreakMode = "always";
     private readonly ManualResetEventSlim _exitCodeKnown = new();
     private int _exitCode;
@@ -333,15 +336,67 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         ShutdownCorDebug();
     }
 
+    /// <summary>Restarts a launched session, keeping user breakpoints and exception filters.</summary>
+    public void Restart()
+    {
+        if (_attached || _launchOptions is not { } launch)
+        {
+            throw new InvalidOperationException("Restart is only supported for launched sessions.");
+        }
+
+        if (_process is not null && !_exited)
+        {
+            Terminate();
+        }
+
+        CancelStepper();
+        ShutdownCorDebug();
+        _process = null;
+        _funcEval.Process = null;
+        _callback = null;
+        _processId = 0;
+        _stopped = false;
+        _exited = false;
+        _entryBreakpointSet = false;
+        _entryBreakpoint = null;
+        _lastStoppedThreadId = 0;
+        _othersFrozen = false;
+        _exitCode = 0;
+        _exitCodeKnown.Reset();
+        _frames.Clear();
+        _variables.Clear();
+        _gotoTargets.Clear();
+        _stepInTargets.Clear();
+        _knownThreads.Clear();
+        _threadNames.Clear();
+        _symbolLookups.Clear();
+        _modules.Dispose();
+        _breakpoints.ResetBindingsForRestart();
+
+        Launch(launch, _options);
+    }
+
+    /// <summary>Any thread: aborts an active func-eval or slow source/symbol download.</summary>
+    public void CancelActiveWork()
+    {
+        _funcEval.RequestAbort();
+        _sources.CancelPending();
+        SymbolServer.CancelPending();
+    }
+
     /// <summary>Kills the debuggee.</summary>
     public void Terminate()
     {
         if (_process is null || _exited)
         {
-            if (_launcher is not null && _processId > 0 && _process is null)
+            if (_launcher is not null && _processId > 0 && _process is null && !_exited)
             {
-                // The runtime never started; kill the suspended process directly.
+                // The runtime never started; kill the suspended process directly and notify exit.
+                _exited = true;
                 KillProcess(_processId);
+                ShutdownCorDebug();
+                _events.Exited(1);
+                _events.Terminated();
             }
 
             return;
@@ -445,7 +500,7 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         EnterStopped(new StopInfo(StopReason.Pause, threadId) { Description = "Paused" });
     }
 
-    public void Step(int threadId, StepKind kind, bool singleThread = false)
+    public void Step(int threadId, StepKind kind, bool singleThread = false, int? targetId = null)
     {
         RequireStopped();
         var thread = GetThread(threadId);
@@ -454,6 +509,13 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         if (singleThread)
         {
             FreezeOtherThreads(thread);
+        }
+
+        if (kind == StepKind.In && targetId is { } chosenTarget)
+        {
+            StartStepInTarget(thread, chosenTarget);
+            Resume();
+            return;
         }
 
         if (kind == StepKind.Out && TryStartAsyncStepOut(thread, threadId))
@@ -470,11 +532,77 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         Resume();
     }
 
+    /// <summary>Callable targets inside the current statement of <paramref name="frameId"/>.</summary>
+    public List<StepInTargetView> GetStepInTargets(int frameId)
+    {
+        RequireStopped();
+        _stepInTargets.Clear();
+        var frame = _frames.Get(frameId) ?? throw new InvalidOperationException($"Unknown frame {frameId}.");
+        if (frame.Module is not { Metadata: { } metadata } module
+            || GetILFrame(frame) is not { } il
+            || TryGetStepRange(il) is not var (start, end))
+        {
+            return [];
+        }
+
+        var calls = metadata.GetCallsInRange(frame.MethodToken, start, end);
+        var result = new List<StepInTargetView>(calls.Count);
+        for (var i = 0; i < calls.Count; i++)
+        {
+            var (offset, label) = calls[i];
+            _stepInTargets.Add(new StepInTargetEntry(offset, HasEarlierCalls: i > 0));
+            var where = module.Symbols?.GetLocation(frame.MethodToken, offset) ?? frame.Location;
+            result.Add(new StepInTargetView(
+                _stepInTargets.Count,
+                label,
+                where?.StartLine ?? 0,
+                where?.StartColumn ?? 0,
+                where?.EndLine ?? 0,
+                where?.EndColumn ?? 0));
+        }
+
+        return result;
+    }
+
+    private void StartStepInTarget(ICorDebugThread thread, int targetId)
+    {
+        if (targetId <= 0 || targetId > _stepInTargets.Count)
+        {
+            throw new InvalidOperationException("Unknown step-in target.");
+        }
+
+        var target = _stepInTargets[targetId - 1];
+        var currentOffset = thread.GetActiveFrame(out var frame) >= 0 && frame is ICorDebugILFrame il
+            && il.GetIP(out var ip, out _) >= 0
+            ? ip
+            : 0u;
+
+        // If earlier calls precede the chosen target, step OVER up to CallOffset first, then
+        // step IN at CallOffset when StepComplete fires.
+        if (target.HasEarlierCalls && currentOffset < target.CallOffset)
+        {
+            if (!StartStepRange(thread, stepIn: false, currentOffset, target.CallOffset))
+            {
+                throw new InvalidOperationException("Cannot step to the selected target.");
+            }
+
+            _stepInTargetOffset = target.CallOffset;
+            return;
+        }
+
+        var rangeStart = Math.Min(currentOffset, target.CallOffset);
+        if (!StartStepRange(thread, stepIn: true, rangeStart, target.CallOffset + 5))
+        {
+            throw new InvalidOperationException("Cannot step into the selected target.");
+        }
+    }
+
     private void Resume()
     {
         _frames.Clear();
         _variables.Clear();
         _gotoTargets.Clear();
+        _stepInTargets.Clear();
         _stopped = false;
         var hr = _process!.Continue(false);
         if (hr < 0)
@@ -666,6 +794,7 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         _frames.Clear();
         _variables.Clear();
         _gotoTargets.Clear();
+        _stepInTargets.Clear();
         return thread.GetID(out var id) >= 0 ? (int)id : threadId;
     }
 
@@ -764,6 +893,33 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
     };
 
     // ---- Breakpoints ------------------------------------------------------------------
+
+    /// <summary>Column-accurate locations in <paramref name="path"/> where a breakpoint can bind.</summary>
+    public List<BreakpointLocationView> GetBreakpointLocations(string path, int startLine, int? endLine)
+    {
+        var documentPath = _sources.ToDocumentPath(path);
+        var limit = endLine ?? startLine;
+        var seen = new HashSet<(int Line, int Column)>();
+        var result = new List<BreakpointLocationView>();
+        foreach (var module in _modules.Snapshot())
+        {
+            if (module.Symbols is not { } symbols)
+            {
+                continue;
+            }
+
+            foreach (var location in symbols.GetBreakpointLocations(documentPath, startLine, limit))
+            {
+                if (seen.Add((location.StartLine, location.StartColumn)))
+                {
+                    result.Add(new BreakpointLocationView(location.StartLine, location.StartColumn, location.EndLine, location.EndColumn));
+                }
+            }
+        }
+
+        result.Sort(static (a, b) => a.Line != b.Line ? a.Line.CompareTo(b.Line) : a.Column.CompareTo(b.Column));
+        return result;
+    }
 
     public List<BreakpointView> SetSourceBreakpoints(string path, IReadOnlyList<SourceBreakpointSpec> specs)
     {

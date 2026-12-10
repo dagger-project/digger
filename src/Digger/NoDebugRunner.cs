@@ -38,7 +38,14 @@ internal static class NoDebugRunner
 
         foreach (var (key, value) in arguments.Env ?? [])
         {
-            info.Environment[key] = value;
+            if (value is null)
+            {
+                _ = info.Environment.Remove(key);
+            }
+            else
+            {
+                info.Environment[key] = value;
+            }
         }
 
         var process = Process.Start(info) ?? throw new InvalidOperationException($"Failed to start '{program}'.");

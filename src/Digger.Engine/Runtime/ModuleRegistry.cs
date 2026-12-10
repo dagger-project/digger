@@ -49,6 +49,7 @@ public sealed class ModuleRegistry : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<ulong, LoadedModule> _modules = [];
+    private ulong _syntheticKey = 1;
 
     public LoadedModule? Find(ulong baseAddress)
     {
@@ -58,8 +59,26 @@ public sealed class ModuleRegistry : IDisposable
         }
     }
 
-    public LoadedModule? Find(ICorDebugModule module) =>
-        module.GetBaseAddress(out var address) >= 0 ? Find(address) : null;
+    public LoadedModule? Find(ICorDebugModule module)
+    {
+        if (module.GetBaseAddress(out var address) >= 0 && address != 0)
+        {
+            return Find(address);
+        }
+
+        lock (_gate)
+        {
+            foreach (var loaded in _modules.Values)
+            {
+                if (ReferenceEquals(loaded.Module, module))
+                {
+                    return loaded;
+                }
+            }
+
+            return null;
+        }
+    }
 
     public LoadedModule? FindByPath(string path)
     {
@@ -89,11 +108,26 @@ public sealed class ModuleRegistry : IDisposable
     internal LoadedModule Register(ICorDebugModule module, bool justMyCode)
     {
         _ = module.GetBaseAddress(out var baseAddress);
+        var key = baseAddress;
         lock (_gate)
         {
-            if (_modules.TryGetValue(baseAddress, out var existing))
+            if (key != 0 && _modules.TryGetValue(key, out var existing))
             {
                 return existing;
+            }
+
+            if (key == 0)
+            {
+                foreach (var candidate in _modules.Values)
+                {
+                    if (ReferenceEquals(candidate.Module, module))
+                    {
+                        return candidate;
+                    }
+                }
+
+                // Dynamic/in-memory modules can report BaseAddress == 0; give each a unique key.
+                key = _syntheticKey++;
             }
         }
 
@@ -104,20 +138,20 @@ public sealed class ModuleRegistry : IDisposable
             ? null
             : ModuleMetadata.TryOpen(path, loadSymbols: true);
 
-        var loaded = new LoadedModule(module, baseAddress, path, metadata)
+        var loaded = new LoadedModule(module, key, path, metadata)
         {
             IsUserCode = metadata?.Symbols is not null && (!justMyCode || !metadata.IsOptimized),
         };
 
         lock (_gate)
         {
-            if (_modules.TryGetValue(baseAddress, out var raced))
+            if (_modules.TryGetValue(key, out var raced))
             {
                 loaded.Dispose();
                 return raced;
             }
 
-            _modules[baseAddress] = loaded;
+            _modules[key] = loaded;
         }
 
         return loaded;
@@ -128,7 +162,21 @@ public sealed class ModuleRegistry : IDisposable
         _ = module.GetBaseAddress(out var baseAddress);
         lock (_gate)
         {
-            return _modules.Remove(baseAddress, out var removed) ? removed : null;
+            if (baseAddress != 0)
+            {
+                return _modules.Remove(baseAddress, out var removed) ? removed : null;
+            }
+
+            foreach (var (key, loaded) in _modules)
+            {
+                if (ReferenceEquals(loaded.Module, module))
+                {
+                    _ = _modules.Remove(key);
+                    return loaded;
+                }
+            }
+
+            return null;
         }
     }
 

@@ -35,6 +35,7 @@ const string Usage = """
       exec      debug an already built program (.dll or apphost executable)
       test      build a test project and debug its tests
       attach    attach to a running .NET process
+      ps        list running .NET processes (--json for scripts/editors)
       dap       run a Debug Adapter Protocol server for an editor, over stdin/stdout
       version   print the version
       help      show this help
@@ -68,6 +69,9 @@ switch (args.Length > 0 ? args[0] : "help")
         break;
     case "debug" or "exec" or "attach" or "test":
         return TerminalCommand.Run(args[0], args[1..]);
+    case "ps":
+        DbgShim.UseLibrary(Environment.GetEnvironmentVariable("DIGGER_DBGSHIM"));
+        return DotnetProcesses.Run(args[1..]);
     case "version" or "--version":
         await Console.Out.WriteLineAsync(typeof(DapServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0");
         return 0;

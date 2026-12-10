@@ -105,6 +105,25 @@ public sealed class EngineTests
             Assert.Empty(manager.SetSourceBreakpoints("C:/Repo/Program.cs", []));
         }
     }
+
+    [Fact]
+    public void EngineDispatcher_InvokeAfterDisposeDoesNotDeadlock()
+    {
+        var dispatcher = new Digger.Engine.Infrastructure.EngineDispatcher();
+        dispatcher.Dispose();
+        var ran = false;
+        dispatcher.Invoke(() => ran = true);
+        Assert.False(ran);
+    }
+
+    [Theory]
+    [InlineData("\"hello\"", "hello")]
+    [InlineData("\"a\\nb\\t\\0\"", "a\nb\t\0")]
+    [InlineData("\"C:\\\\path\\\\file\"", "C:\\path\\file")]
+    [InlineData("\"\\d+\\s*\"", "\\d+\\s*")]
+    [InlineData("\"\\u00E9\"", "é")]
+    public void UnquoteCSharpString_PreservesBackslashesAndUnescapesCSharp(string literal, string expected) =>
+        Assert.Equal(expected, Digger.Engine.Inspection.ValueInspector.UnquoteCSharpString(literal));
 }
 
 public sealed class ExpressionParserTests

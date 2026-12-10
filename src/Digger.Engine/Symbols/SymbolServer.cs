@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Threading;
 using Digger.Engine.Infrastructure;
 
 namespace Digger.Engine.Symbols;
@@ -17,6 +18,20 @@ internal static class SymbolServer
 {
     private static readonly HttpClient Http = CreateClient();
     private static readonly HashSet<string> Attempted = new(StringComparer.Ordinal);
+    private static CancellationTokenSource? s_activeDownload;
+
+    /// <summary>Any thread: cancels an in-flight symbol-server download.</summary>
+    public static void CancelPending()
+    {
+        try
+        {
+            Volatile.Read(ref s_activeDownload)?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Finished between read and cancel.
+        }
+    }
 
     private static readonly string[] Servers =
     [
@@ -51,26 +66,35 @@ internal static class SymbolServer
         {
             try
             {
-                using var response = Http.GetAsync(new Uri($"{server}/{pdbName}/{key}/{pdbName}")).GetAwaiter().GetResult();
-                if (response.StatusCode != HttpStatusCode.OK)
+                using var cancel = new CancellationTokenSource();
+                Volatile.Write(ref s_activeDownload, cancel);
+                try
                 {
-                    continue;
+                    using var response = Http.GetAsync(new Uri($"{server}/{pdbName}/{key}/{pdbName}"), cancel.Token).GetAwaiter().GetResult();
+                    if (response.StatusCode != HttpStatusCode.OK)
+                    {
+                        continue;
+                    }
+
+                    var bytes = response.Content.ReadAsByteArrayAsync(cancel.Token).GetAwaiter().GetResult();
+
+                    // Portable PDBs are ECMA-335 metadata ("BSJB"); Windows PDBs are not readable here.
+                    if (bytes.Length < 4 || bytes[0] != (byte)'B' || bytes[1] != (byte)'S' || bytes[2] != (byte)'J' || bytes[3] != (byte)'B')
+                    {
+                        continue;
+                    }
+
+                    _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    File.WriteAllBytes(path, bytes);
+                    Log.Info($"Downloaded symbols {pdbName} from {server}");
+                    return path;
                 }
-
-                var bytes = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-
-                // Portable PDBs are ECMA-335 metadata ("BSJB"); Windows PDBs are not readable here.
-                if (bytes.Length < 4 || bytes[0] != (byte)'B' || bytes[1] != (byte)'S' || bytes[2] != (byte)'J' || bytes[3] != (byte)'B')
+                finally
                 {
-                    continue;
+                    _ = Interlocked.CompareExchange(ref s_activeDownload, null, cancel);
                 }
-
-                _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllBytes(path, bytes);
-                Log.Info($"Downloaded symbols {pdbName} from {server}");
-                return path;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or System.Threading.Tasks.TaskCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
             {
                 Log.Warn($"Symbol server {server} failed for {pdbName}: {ex.Message}");
             }

@@ -237,7 +237,7 @@ public sealed partial class DebugSession
         return frame.StateMachine is null && frame.Module?.Metadata is { } metadata ? metadata.GetParameterNames(frame.MethodToken) : [];
     }
 
-    public List<VariableView> GetVariables(int reference, int start, int count, bool hex)
+    public List<VariableView> GetVariables(int reference, int start, int count, bool hex, VariableFilter filter = VariableFilter.All)
     {
         RequireStopped();
         var container = _variables.Get(reference) ?? throw new InvalidOperationException("The variable is no longer valid.");
@@ -248,7 +248,7 @@ public sealed partial class DebugSession
         // so it is evaluated afterwards, from each value's pinned source.
         var result = new List<VariableView>();
         var displays = new List<(int Index, PendingDisplay Display)>();
-        foreach (var child in container.GetChildren(start, count))
+        foreach (var child in container.GetChildren(start, count, filter))
         {
             var (view, display) = ToView(child, hex, context);
             if (display is not null)
@@ -301,6 +301,7 @@ public sealed partial class DebugSession
             {
                 Reference = _variables.Add(new ContextContainer(group, context)),
                 IndexedCount = group.IndexedCount,
+                NamedCount = group.NamedCount,
                 Kind = child.Kind,
                 IsReadOnly = true,
                 IsLazy = child.IsLazy,
@@ -326,6 +327,7 @@ public sealed partial class DebugSession
             Type = _inspector.GetTypeName(info),
             Reference = container is null ? 0 : _variables.Add(new ContextContainer(container, context)),
             IndexedCount = container?.IndexedCount ?? 0,
+            NamedCount = container?.NamedCount ?? 0,
             EvaluateName = evaluateName,
             Kind = kind,
         };
@@ -385,9 +387,12 @@ public sealed partial class DebugSession
 
         public int IndexedCount => inner.IndexedCount;
 
+        public int NamedCount => inner.NamedCount;
+
         public bool SortByName => inner.SortByName;
 
-        public IEnumerable<NamedValue> GetChildren(int start, int count) => inner.GetChildren(start, count);
+        public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All) =>
+            inner.GetChildren(start, count, filter);
     }
 
     /// <summary>Locals, arguments and <c>this</c> of a frame.</summary>
@@ -397,7 +402,8 @@ public sealed partial class DebugSession
 
         public int IndexedCount => 0;
 
-        public IEnumerable<NamedValue> GetChildren(int start, int count) => session.GetFrameVariables(frame, includeException: true);
+        public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All) =>
+            filter == VariableFilter.Indexed ? [] : session.GetFrameVariables(frame, includeException: true);
     }
 
     /// <summary>
@@ -670,8 +676,8 @@ public sealed partial class DebugSession
 
     // ---- Evaluation -------------------------------------------------------------------
 
-    /// <summary>Evaluates an expression in a frame (hover, watch, REPL).</summary>
-    public VariableView Evaluate(string expression, int? frameId, bool hex)
+    /// <summary>Evaluates an expression in a frame (hover, watch, REPL, clipboard).</summary>
+    public VariableView Evaluate(string expression, int? frameId, bool hex, string? context = null)
     {
         RequireStopped();
         var frame = frameId is { } id ? _frames.Get(id) : null;
@@ -688,8 +694,18 @@ public sealed partial class DebugSession
             throw new InvalidOperationException(error);
         }
 
+        var forClipboard = string.Equals(context, "clipboard", StringComparison.Ordinal);
         if (outcome.Value is { } value)
         {
+            if (forClipboard && value.Target is ICorDebugStringValue str)
+            {
+                return new VariableView(expression, str.GetStringValue() ?? string.Empty)
+                {
+                    Type = "string",
+                    IsReadOnly = true,
+                };
+            }
+
             var (view, display) = ToView(expression, value, hex, new EvalContext(scope.Thread, frame), expression, VariableKind.Data);
             return display is null ? view : view with { Value = EvaluateDisplay(display, view.Value) };
         }
@@ -697,6 +713,11 @@ public sealed partial class DebugSession
         if (outcome.Constant is VoidResult)
         {
             return new VariableView(expression, "void") { Type = "void", IsReadOnly = true };
+        }
+
+        if (forClipboard && outcome.Constant is string rawString)
+        {
+            return new VariableView(expression, rawString) { Type = "string", IsReadOnly = true };
         }
 
         return new VariableView(expression, ValueInspector.FormatPrimitive(outcome.Constant, hex))
@@ -741,7 +762,7 @@ public sealed partial class DebugSession
             throw new InvalidOperationException($"'{name}' cannot be assigned.");
         }
 
-        var error = _inspector.TryAssign(child.Value, value, context.Thread);
+        var error = _inspector.TryAssign(child.Value, value, context.Thread, () => FindChild(container, name)?.Value);
         if (error is not null)
         {
             throw new InvalidOperationException(error);

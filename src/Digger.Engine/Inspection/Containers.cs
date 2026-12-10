@@ -12,8 +12,8 @@ internal sealed class ObjectContainer(ValueInspector inspector, IValueSource sou
 
     public bool SortByName => true;
 
-    public IEnumerable<NamedValue> GetChildren(int start, int count) =>
-        inspector.GetObjectMembers(source, evaluateName, thread);
+    public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All) =>
+        filter == VariableFilter.Indexed ? [] : inspector.GetObjectMembers(source, evaluateName, thread);
 }
 
 /// <summary>Static fields of a type chain.</summary>
@@ -23,7 +23,8 @@ internal sealed class StaticMembersContainer(List<TypeHandle> chain) : IVariable
 
     public bool SortByName => true;
 
-    public IEnumerable<NamedValue> GetChildren(int start, int count) => ValueInspector.GetStaticMembers(chain);
+    public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All) =>
+        filter == VariableFilter.Indexed ? [] : ValueInspector.GetStaticMembers(chain);
 }
 
 /// <summary>Array elements, paged so huge arrays stay cheap.</summary>
@@ -33,8 +34,13 @@ internal sealed class ArrayContainer(IValueSource source, int length, string? ev
 
     public int IndexedCount => length;
 
-    public IEnumerable<NamedValue> GetChildren(int start, int count)
+    public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All)
     {
+        if (filter == VariableFilter.Named)
+        {
+            yield break;
+        }
+
         if (source.Resolve() is not { } root || ValueInspector.Analyze(root).Target is not ICorDebugArrayValue array)
         {
             yield break;
@@ -88,26 +94,36 @@ internal sealed class ArrayContainer(IValueSource source, int length, string? ev
 }
 
 /// <summary>Children produced on demand by a delegate (collection views).</summary>
-internal sealed class LazyContainer(Func<IEnumerable<NamedValue>> children, int indexedCount) : IVariableContainer
+internal sealed class LazyContainer(Func<IEnumerable<NamedValue>> children, int indexedCount, int namedCount = 0) : IVariableContainer
 {
     public int IndexedCount => indexedCount;
 
-    public IEnumerable<NamedValue> GetChildren(int start, int count)
+    public int NamedCount => namedCount;
+
+    public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All)
     {
         var index = 0;
         var end = count > 0 ? start + count : int.MaxValue;
+        var includeNamedOnAll = start == 0 && count == 0;
         foreach (var child in children())
         {
-            // Paging applies to indexed items; trailing groups (Raw View) are always returned.
-            if (child.Group is not null || (index >= start && index < end))
+            var isNamed = child.Group is not null;
+            if (isNamed)
+            {
+                if (filter == VariableFilter.Named || (filter == VariableFilter.All && includeNamedOnAll))
+                {
+                    yield return child;
+                }
+
+                continue;
+            }
+
+            if (filter != VariableFilter.Named && index >= start && index < end)
             {
                 yield return child;
             }
 
-            if (child.Group is null)
-            {
-                index++;
-            }
+            index++;
         }
     }
 }
@@ -117,9 +133,9 @@ internal sealed class LazyPropertyContainer(ValueInspector inspector, IValueSour
 {
     public int IndexedCount => 0;
 
-    public IEnumerable<NamedValue> GetChildren(int start, int count)
+    public IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All)
     {
-        if (source.Resolve() is not { } root)
+        if (filter == VariableFilter.Indexed || source.Resolve() is not { } root)
         {
             yield break;
         }

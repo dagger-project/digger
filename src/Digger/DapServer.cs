@@ -30,6 +30,8 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
     private bool _supportsRunInTerminal;
     private string _terminalKind = "integrated";
     private Process? _noDebugProcess;
+    private VstestRunner? _vstestRunner;
+    private LaunchArguments? _lastLaunch;
     private int _terminatedSent;
 
     public DapServer(DapConnection connection, EngineDispatcher dispatcher)
@@ -52,6 +54,14 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         {
             await foreach (var request in _connection.ReadRequestsAsync(cancellationToken))
             {
+                if (request.Command == "cancel")
+                {
+                    // Must run off the engine thread so it can abort an active func-eval or download.
+                    _session.CancelActiveWork();
+                    _connection.SendResponse(request);
+                    continue;
+                }
+
                 _dispatcher.Post(() => Handle(request));
             }
         }
@@ -82,6 +92,7 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
                 case "attach": Attach(request); break;
                 case "configurationDone": ConfigurationDone(request); break;
                 case "setBreakpoints": SetBreakpoints(request); break;
+                case "breakpointLocations": BreakpointLocations(request); break;
                 case "setFunctionBreakpoints": SetFunctionBreakpoints(request); break;
                 case "setExceptionBreakpoints": SetExceptionBreakpoints(request); break;
                 case "threads": Threads(request); break;
@@ -94,12 +105,15 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
                 case "next": Step(request, StepKind.Over); break;
                 case "stepIn": Step(request, StepKind.In); break;
                 case "stepOut": Step(request, StepKind.Out); break;
+                case "stepInTargets": StepInTargets(request); break;
                 case "pause": Pause(request); break;
                 case "exceptionInfo": ExceptionInfo(request); break;
                 case "gotoTargets": GotoTargets(request); break;
                 case "goto": Goto(request); break;
                 case "completions": Completions(request); break;
                 case "modules": Modules(request); break;
+                case "restart": Restart(request); break;
+                case "digger/tasks": Tasks(request); break;
                 case "terminate": Terminate(request); break;
                 case "disconnect": Disconnect(request); break;
                 default: _connection.SendError(request, $"Request '{request.Command}' is not supported."); break;
@@ -145,6 +159,10 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
             SupportsGotoTargetsRequest = true,
             SupportsCompletionsRequest = true,
             SupportsExceptionFilterOptions = true,
+            SupportsRestartRequest = true,
+            SupportsBreakpointLocationsRequest = true,
+            SupportsStepInTargetsRequest = true,
+            SupportsCancelRequest = true,
             CompletionTriggerCharacters = ["."],
             ExceptionBreakpointFilters =
             [
@@ -167,19 +185,103 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
     private void Launch(DapRequest request)
     {
         var arguments = request.GetArguments(Json.LaunchArguments);
-        if (string.IsNullOrWhiteSpace(arguments.Program))
+        _lastLaunch = arguments;
+        LaunchCore(arguments);
+        _connection.SendResponse(request);
+    }
+
+    private void LaunchCore(LaunchArguments arguments)
+    {
+        var program = arguments.Program;
+        string? projectDirectory = null;
+        Cli.BuiltProject? built = null;
+        if (string.IsNullOrWhiteSpace(program))
         {
-            throw new DapException("'program' is required: the path to the built .dll (or apphost executable).");
+            if (string.IsNullOrWhiteSpace(arguments.Project))
+            {
+                throw new DapException("'program' or 'project' is required.");
+            }
+
+            var buildSettings = new Cli.BuildSettings(arguments.Project)
+            {
+                Configuration = string.IsNullOrWhiteSpace(arguments.Configuration) ? "Debug" : arguments.Configuration,
+                Framework = string.IsNullOrWhiteSpace(arguments.Framework) ? null : arguments.Framework,
+            };
+            built = (arguments.NoBuild
+                ? Cli.ProjectBuilder.FindTargetPath(buildSettings, Output, arguments.DotnetPath)
+                : Cli.ProjectBuilder.Build(buildSettings, Output, arguments.DotnetPath))
+                ?? throw new DapException($"Could not build or locate target for project '{arguments.Project}'.");
+
+            program = built.TargetPath;
+            projectDirectory = built.ProjectDirectory;
+        }
+        else if (!string.IsNullOrWhiteSpace(arguments.Project))
+        {
+            projectDirectory = Directory.Exists(arguments.Project)
+                ? Path.GetFullPath(arguments.Project)
+                : Path.GetDirectoryName(Path.GetFullPath(arguments.Project));
+        }
+        else if (!string.IsNullOrWhiteSpace(arguments.Cwd))
+        {
+            projectDirectory = Path.GetFullPath(arguments.Cwd);
+        }
+
+        // Apply Properties/launchSettings.json profile defaults if requested.
+        var profile = projectDirectory is not null && !string.IsNullOrWhiteSpace(arguments.LaunchProfile)
+            ? LaunchSettings.Load(projectDirectory, arguments.LaunchProfile)
+            : null;
+        var mergedArgs = MergeArgs(profile?.Arguments, arguments.Args);
+        var mergedEnv = MergeEnv(profile?.Environment, arguments.Env);
+        var cwd = !string.IsNullOrWhiteSpace(arguments.Cwd) ? arguments.Cwd
+            : !string.IsNullOrWhiteSpace(profile?.WorkingDirectory) ? profile.WorkingDirectory
+            : projectDirectory;
+
+        var sessionOptions = new SessionOptions
+        {
+            JustMyCode = arguments.JustMyCode,
+            EvaluateProperties = arguments.EvaluateProperties,
+            StepFiltering = arguments.EnableStepFiltering,
+            LazyProperties = arguments.LazyProperties,
+            SymbolServer = arguments.SymbolServer,
+            SourceLink = arguments.SourceLink,
+            SourceFileMap = arguments.SourceFileMap,
+        };
+
+        // VSTest project (OutputType Library + IsTestProject): launch via `dotnet test` with VSTEST_HOST_DEBUG=1 and attach.
+        if (built is { IsTestProject: true, IsExecutable: false } && !arguments.NoDebug)
+        {
+            _vstestRunner = VstestRunner.Start(
+                arguments.Project!,
+                arguments.Configuration,
+                arguments.Framework,
+                arguments.TestFilter,
+                mergedArgs,
+                mergedEnv,
+                arguments.DotnetPath,
+                Output,
+                exitCode => _dispatcher.Post(() =>
+                {
+                    Exited(exitCode);
+                    Terminated();
+                }));
+            _session.Attach(_vstestRunner.HostProcessId, sessionOptions);
+            return;
         }
 
         if (arguments.NoDebug)
         {
-            _noDebugProcess = NoDebugRunner.Start(arguments, Output, exitCode => _dispatcher.Post(() =>
+            var noDebugArgs = arguments with
+            {
+                Program = program,
+                Args = mergedArgs,
+                Cwd = cwd,
+                Env = mergedEnv,
+            };
+            _noDebugProcess = NoDebugRunner.Start(noDebugArgs, Output, exitCode => _dispatcher.Post(() =>
             {
                 Exited(exitCode);
                 Terminated();
             }));
-            _connection.SendResponse(request);
             return;
         }
 
@@ -198,26 +300,45 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         }
 
         _session.Launch(
-            new LaunchOptions(arguments.Program)
+            new LaunchOptions(program)
             {
-                Arguments = arguments.Args ?? [],
-                WorkingDirectory = arguments.Cwd,
-                Environment = arguments.Env,
+                Arguments = mergedArgs,
+                WorkingDirectory = cwd,
+                Environment = mergedEnv,
                 StopAtEntry = arguments.StopAtEntry,
                 DotnetPath = arguments.DotnetPath,
                 Terminal = terminal,
             },
-            new SessionOptions
+            sessionOptions);
+    }
+
+    private static List<string> MergeArgs(IReadOnlyList<string>? profileArgs, List<string>? launchArgs)
+    {
+        if (launchArgs is { Count: > 0 })
+        {
+            return launchArgs;
+        }
+
+        return profileArgs is { Count: > 0 } ? [.. profileArgs] : [];
+    }
+
+    private static Dictionary<string, string?>? MergeEnv(IReadOnlyDictionary<string, string?>? profileEnv, Dictionary<string, string?>? launchEnv)
+    {
+        if (profileEnv is null or { Count: 0 })
+        {
+            return launchEnv;
+        }
+
+        var merged = new Dictionary<string, string?>(profileEnv, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        if (launchEnv is not null)
+        {
+            foreach (var (key, value) in launchEnv)
             {
-                JustMyCode = arguments.JustMyCode,
-                EvaluateProperties = arguments.EvaluateProperties,
-                StepFiltering = arguments.EnableStepFiltering,
-                LazyProperties = arguments.LazyProperties,
-                SymbolServer = arguments.SymbolServer,
-                SourceLink = arguments.SourceLink,
-                SourceFileMap = arguments.SourceFileMap,
-            });
-        _connection.SendResponse(request);
+                merged[key] = value;
+            }
+        }
+
+        return merged;
     }
 
     private void Attach(DapRequest request)
@@ -255,7 +376,7 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         {
             specs.Add(new SourceBreakpointSpec(
                 FromClientLine(breakpoint.Line),
-                breakpoint.Column,
+                breakpoint.Column is { } column ? FromClientColumn(column) : null,
                 NullIfEmpty(breakpoint.Condition),
                 NullIfEmpty(breakpoint.HitCondition),
                 NullIfEmpty(breakpoint.LogMessage)));
@@ -268,6 +389,27 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         }
 
         _connection.SendResponse(request, new BreakpointsResponseBody(result), Json.BreakpointsResponseBody);
+    }
+
+    private void BreakpointLocations(DapRequest request)
+    {
+        var arguments = request.GetArguments(Json.BreakpointLocationsArguments);
+        var path = arguments.Source.Path ?? throw new DapException("breakpointLocations needs a source path.");
+        var startLine = FromClientLine(arguments.Line);
+        var endLine = arguments.EndLine is { } end ? FromClientLine(end) : (int?)null;
+        var locations = new List<BreakpointLocation>();
+        foreach (var location in _session.GetBreakpointLocations(path, startLine, endLine))
+        {
+            locations.Add(new BreakpointLocation
+            {
+                Line = ToClientLine(location.Line),
+                Column = ToClientColumn(location.Column),
+                EndLine = ToClientLine(location.EndLine),
+                EndColumn = ToClientColumn(location.EndColumn),
+            });
+        }
+
+        _connection.SendResponse(request, new BreakpointLocationsResponseBody(locations), Json.BreakpointLocationsResponseBody);
     }
 
     private void SetFunctionBreakpoints(DapRequest request)
@@ -353,8 +495,14 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         var arguments = request.GetArguments(Json.VariablesArguments);
         var start = arguments.Start ?? 0;
         var count = arguments.Count ?? 0;
+        var filter = arguments.Filter switch
+        {
+            "indexed" => VariableFilter.Indexed,
+            "named" => VariableFilter.Named,
+            _ => VariableFilter.All,
+        };
         var result = new List<Variable>();
-        foreach (var view in _session.GetVariables(arguments.VariablesReference, start, count, arguments.Format?.Hex ?? false))
+        foreach (var view in _session.GetVariables(arguments.VariablesReference, start, count, arguments.Format?.Hex ?? false, filter))
         {
             result.Add(ToDap(view));
         }
@@ -382,15 +530,90 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
             throw new DapException("Expressions can only be evaluated while the debuggee is paused.");
         }
 
-        var view = _session.Evaluate(arguments.Expression, arguments.FrameId, arguments.Format?.Hex ?? false);
+        var hex = arguments.Format?.Hex ?? false;
+        if (string.Equals(arguments.Context, "repl", StringComparison.Ordinal)
+            && TryEvaluateReplCommand(arguments.Expression, arguments.FrameId, hex) is { } replView)
+        {
+            SendEvaluateResponse(request, replView);
+            return;
+        }
+
+        var view = _session.Evaluate(arguments.Expression, arguments.FrameId, hex, arguments.Context);
+        SendEvaluateResponse(request, view);
+    }
+
+    private void SendEvaluateResponse(DapRequest request, VariableView view) =>
         _connection.SendResponse(request, new EvaluateResponseBody
         {
             Result = view.Value,
             Type = view.Type,
             VariablesReference = view.Reference,
             IndexedVariables = view.IndexedCount > 0 ? view.IndexedCount : null,
+            NamedVariables = view.NamedCount > 0 ? view.NamedCount : null,
             PresentationHint = Hint(view),
         }, Json.EvaluateResponseBody);
+
+    private VariableView? TryEvaluateReplCommand(string expression, int? frameId, bool hex)
+    {
+        var trimmed = expression.Trim();
+        if (trimmed.Equals("!tasks", StringComparison.Ordinal) || trimmed.Equals("!tasks -a", StringComparison.Ordinal))
+        {
+            var userOnly = !trimmed.EndsWith("-a", StringComparison.Ordinal);
+            var tasks = _session.GetAsyncTasks(userOnly);
+            if (tasks.Count == 0)
+            {
+                return new VariableView(expression, "No async tasks in flight.") { IsReadOnly = true };
+            }
+
+            var lines = new List<string>(tasks.Count);
+            foreach (var task in tasks)
+            {
+                var where = task.SourcePath is { } sourcePath ? $" {Path.GetFileName(sourcePath)}:{task.Line}" : string.Empty;
+                var state = task.IsRunning && task.ThreadId != 0 ? $" [running on thread {task.ThreadId}]"
+                    : task.IsRunning ? " [running]"
+                    : " [awaiting]";
+                var caller = task.AwaitedBy is { } awaitedBy ? $" <- {awaitedBy}" : string.Empty;
+                lines.Add($"Task {task.Id} (thread {-task.Id}) - {task.Name}{where}{state}{caller}");
+            }
+
+            return new VariableView(expression, string.Join("\n", lines)) { IsReadOnly = true };
+        }
+
+        if (trimmed.StartsWith("!call ", StringComparison.Ordinal))
+        {
+            var inner = trimmed[6..].Trim();
+            if (inner.Length == 0)
+            {
+                throw new DapException("Usage: !call <expression>");
+            }
+
+            return _session.Call(inner, frameId, hex);
+        }
+
+        return null;
+    }
+
+    private void Tasks(DapRequest request)
+    {
+        var arguments = request.GetArgumentsOrDefault(Json.TasksArguments, new TasksArguments());
+        var tasks = new List<DapTask>();
+        foreach (var task in _session.GetAsyncTasks(userCodeOnly: !arguments.All))
+        {
+            tasks.Add(new DapTask
+            {
+                Id = task.Id,
+                VirtualThreadId = -task.Id,
+                Name = task.Name,
+                SourcePath = task.SourcePath,
+                Line = task.Line > 0 ? ToClientLine(task.Line) : 0,
+                IsRunning = task.IsRunning,
+                ThreadId = task.ThreadId,
+                IsUserCode = task.IsUserCode,
+                AwaitedBy = task.AwaitedBy,
+            });
+        }
+
+        _connection.SendResponse(request, new TasksResponseBody(tasks), Json.TasksResponseBody);
     }
 
     private void Continue(DapRequest request)
@@ -403,8 +626,28 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
     private void Step(DapRequest request, StepKind kind)
     {
         var arguments = request.GetArguments(Json.ThreadArguments);
-        _session.Step(arguments.ThreadId, kind, arguments.SingleThread);
+        _session.Step(arguments.ThreadId, kind, arguments.SingleThread, arguments.TargetId);
         _connection.SendResponse(request);
+    }
+
+    private void StepInTargets(DapRequest request)
+    {
+        var arguments = request.GetArguments(Json.StepInTargetsArguments);
+        var targets = new List<StepInTarget>();
+        foreach (var target in _session.GetStepInTargets(arguments.FrameId))
+        {
+            targets.Add(new StepInTarget
+            {
+                Id = target.Id,
+                Label = target.Label,
+                Line = target.Line > 0 ? ToClientLine(target.Line) : null,
+                Column = target.Column > 0 ? ToClientColumn(target.Column) : null,
+                EndLine = target.EndLine > 0 ? ToClientLine(target.EndLine) : null,
+                EndColumn = target.EndColumn > 0 ? ToClientColumn(target.EndColumn) : null,
+            });
+        }
+
+        _connection.SendResponse(request, new StepInTargetsResponseBody(targets), Json.StepInTargetsResponseBody);
     }
 
     private void GotoTargets(DapRequest request)
@@ -476,13 +719,41 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
 
     private void Modules(DapRequest request)
     {
-        var modules = new List<DapModule>();
-        foreach (var module in _session.GetModules())
+        var arguments = request.GetArgumentsOrDefault(Json.ModulesArguments, new ModulesArguments());
+        var all = _session.GetModules();
+        var start = Math.Clamp(arguments.StartModule ?? 0, 0, all.Count);
+        var count = arguments.ModuleCount is > 0 and var requested ? Math.Min(requested, all.Count - start) : all.Count - start;
+        var modules = new List<DapModule>(count);
+        for (var i = start; i < start + count; i++)
         {
-            modules.Add(ToDap(module));
+            modules.Add(ToDap(all[i]));
         }
 
-        _connection.SendResponse(request, new ModulesResponseBody(modules, modules.Count), Json.ModulesResponseBody);
+        _connection.SendResponse(request, new ModulesResponseBody(modules, all.Count), Json.ModulesResponseBody);
+    }
+
+    private void Restart(DapRequest request)
+    {
+        _ = Interlocked.Exchange(ref _terminatedSent, 0);
+        if (_lastLaunch is { NoDebug: true } launch)
+        {
+            if (_noDebugProcess is { HasExited: false } process)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            _noDebugProcess?.Dispose();
+            _noDebugProcess = NoDebugRunner.Start(launch, Output, exitCode => _dispatcher.Post(() =>
+            {
+                Exited(exitCode);
+                Terminated();
+            }));
+            _connection.SendResponse(request);
+            return;
+        }
+
+        _session.Restart();
+        _connection.SendResponse(request);
     }
 
     private void Terminate(DapRequest request)
@@ -492,6 +763,7 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
             process.Kill(entireProcessTree: true);
         }
 
+        _vstestRunner?.Kill();
         _session.Terminate();
         _connection.SendResponse(request);
     }
@@ -502,6 +774,11 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         if (_noDebugProcess is { HasExited: false } process && arguments.TerminateDebuggee != false)
         {
             process.Kill(entireProcessTree: true);
+        }
+
+        if (arguments.TerminateDebuggee != false)
+        {
+            _vstestRunner?.Kill();
         }
 
         _session.Disconnect(arguments.TerminateDebuggee);
@@ -632,6 +909,7 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         Type = view.Type,
         VariablesReference = view.Reference,
         IndexedVariables = view.IndexedCount > 0 ? view.IndexedCount : null,
+        NamedVariables = view.NamedCount > 0 ? view.NamedCount : null,
         EvaluateName = view.EvaluateName,
         PresentationHint = Hint(view),
     };
@@ -682,6 +960,8 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
 
     private int ToClientColumn(int column) => _columnsStartAt1 ? column : column - 1;
 
+    private int FromClientColumn(int column) => _columnsStartAt1 ? column : column + 1;
+
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
     /// <summary>Releases the session on the engine thread, where it lives.</summary>
@@ -691,6 +971,7 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
         {
             _session.Dispose();
             _noDebugProcess?.Dispose();
+            _vstestRunner?.Dispose();
             return;
         }
 

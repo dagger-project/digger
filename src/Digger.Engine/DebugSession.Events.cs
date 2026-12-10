@@ -19,6 +19,7 @@ public sealed partial class DebugSession
     private int _stepAttempts;
     private AsyncStep? _asyncStep;
     private AsyncStepOut? _asyncStepOut;
+    private uint? _stepInTargetOffset;
 
     /// <summary>
     /// A step out of an async method that already yielded (it runs on a thread-pool thread,
@@ -30,10 +31,10 @@ public sealed partial class DebugSession
 
     /// <summary>
     /// A step over an <c>await</c>: if the state machine yields, the stepper finishes in the
-    /// caller, so instead we run until <see cref="Resume"/> is hit by the same state machine
-    /// instance (<see cref="StateMachine"/>), then finish the statement with a normal step.
+    /// caller, so instead we run until one of <see cref="Resumes"/> is hit by the same state
+    /// machine instance (<see cref="StateMachine"/>), then finish the statement with a normal step.
     /// </summary>
-    private sealed record AsyncStep(UserBreakpoint Resume, ICorDebugHandleValue? StateMachine, uint MethodToken);
+    private sealed record AsyncStep(List<UserBreakpoint> Resumes, ICorDebugHandleValue? StateMachine, uint MethodToken);
 
     // ---- Callback entry (runtime callback thread) -------------------------------------
 
@@ -286,7 +287,7 @@ public sealed partial class DebugSession
             return false;
         }
 
-        if (_asyncStep is { } asyncStep && IndexOf(hits, asyncStep.Resume) >= 0)
+        if (_asyncStep is { } asyncStep && HitsAny(hits, asyncStep.Resumes))
         {
             return OnAsyncResume(e.Thread, asyncStep);
         }
@@ -354,6 +355,19 @@ public sealed partial class DebugSession
         }
 
         return StopFor(stopReason, e.Thread, hitIds: hitIds);
+    }
+
+    private static bool HitsAny(IReadOnlyList<UserBreakpoint> hits, List<UserBreakpoint> targets)
+    {
+        foreach (var target in targets)
+        {
+            if (IndexOf(hits, target) >= 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static int IndexOf(IReadOnlyList<UserBreakpoint> list, UserBreakpoint item)
@@ -571,6 +585,34 @@ public sealed partial class DebugSession
         return true;
     }
 
+    private bool StartStepRange(ICorDebugThread thread, bool stepIn, uint start, uint end)
+    {
+        _ = thread.GetActiveFrame(out var frame);
+        ICorDebugStepper stepper;
+        var hr = frame is not null ? frame.CreateStepper(out stepper) : thread.CreateStepper(out stepper);
+        if (hr < 0)
+        {
+            return false;
+        }
+
+        _ = stepper.SetUnmappedStopMask(CorDebugUnmappedStop.None);
+        _ = stepper.SetInterceptMask(CorDebugIntercept.None);
+        if (stepper is ICorDebugStepper2 stepper2)
+        {
+            _ = stepper2.SetJMC(_options.JustMyCode);
+        }
+
+        hr = stepper.StepRange(stepIn, start, end);
+        if (hr < 0)
+        {
+            return false;
+        }
+
+        _stepper = stepper;
+        _stepKind = stepIn ? StepKind.In : StepKind.Over;
+        return true;
+    }
+
     private (uint Start, uint End)? TryGetStepRange(ICorDebugILFrame frame)
     {
         if (frame.GetIP(out var offset, out _) < 0
@@ -594,6 +636,20 @@ public sealed partial class DebugSession
         if (e.Thread is null)
         {
             return false;
+        }
+
+        if (_stepInTargetOffset is { } callOffset)
+        {
+            _stepInTargetOffset = null;
+            _stepAttempts = 0;
+            var currentIp = e.Thread.GetActiveFrame(out var active) >= 0 && active is ICorDebugILFrame il
+                && il.GetIP(out var ip, out _) >= 0
+                ? ip
+                : callOffset;
+            if (StartStepRange(e.Thread, stepIn: true, Math.Min(currentIp, callOffset), callOffset + 5))
+            {
+                return false;
+            }
         }
 
         if (_asyncStep is { } asyncStep)
@@ -659,6 +715,7 @@ public sealed partial class DebugSession
         }
 
         DisarmAsyncStep();
+        _stepInTargetOffset = null;
     }
 
     // ---- Async stepping ---------------------------------------------------------------
@@ -673,6 +730,8 @@ public sealed partial class DebugSession
             return;
         }
 
+        var resumes = new List<UserBreakpoint>();
+        uint resumeMethodToken = 0;
         foreach (var point in symbols.GetAwaitPoints(token))
         {
             if (point.YieldOffset < start || point.YieldOffset >= end)
@@ -680,24 +739,28 @@ public sealed partial class DebugSession
                 continue;
             }
 
-            var resume = _breakpoints.AddInternal(module, point.ResumeMethodToken, point.ResumeOffset);
-            if (resume is null)
+            if (_breakpoints.AddInternal(module, point.ResumeMethodToken, point.ResumeOffset) is { } resume)
             {
-                return;
+                resumes.Add(resume);
+                resumeMethodToken = point.ResumeMethodToken;
             }
+        }
 
-            // Pin the state machine so the resumed frame can be matched to this invocation.
-            ICorDebugHandleValue? stateMachine = null;
-            if (frame.GetArgument(0, out var self) >= 0
-                && ValueInspector.Analyze(self).Heap is ICorDebugHeapValue2 heap
-                && heap.CreateHandle(CorDebugHandleType.Strong, out var handle) >= 0)
-            {
-                stateMachine = handle;
-            }
-
-            _asyncStep = new AsyncStep(resume, stateMachine, point.ResumeMethodToken);
+        if (resumes.Count == 0)
+        {
             return;
         }
+
+        // Pin the state machine so the resumed frame can be matched to this invocation.
+        ICorDebugHandleValue? stateMachine = null;
+        if (frame.GetArgument(0, out var self) >= 0
+            && ValueInspector.Analyze(self).Heap is ICorDebugHeapValue2 heap
+            && heap.CreateHandle(CorDebugHandleType.Strong, out var handle) >= 0)
+        {
+            stateMachine = handle;
+        }
+
+        _asyncStep = new AsyncStep(resumes, stateMachine, resumeMethodToken);
     }
 
     private bool OnAsyncResume(ICorDebugThread thread, AsyncStep asyncStep)
@@ -720,8 +783,9 @@ public sealed partial class DebugSession
         && il.GetFunctionToken(out var token) >= 0
         && token == asyncStep.MethodToken
         && il.GetIP(out var offset, out _) >= 0
-        && asyncStep.Resume.Bound.Count > 0
-        && asyncStep.Resume.Bound[0].Module.Symbols is { } symbols
+        && asyncStep.Resumes.Count > 0
+        && asyncStep.Resumes[0].Bound.Count > 0
+        && asyncStep.Resumes[0].Bound[0].Module.Symbols is { } symbols
         && !symbols.IsHiddenOffset(token, offset)
         && IsSameStateMachine(thread, asyncStep);
 
@@ -829,7 +893,11 @@ public sealed partial class DebugSession
         if (_asyncStep is { } asyncStep)
         {
             _asyncStep = null;
-            _breakpoints.Remove(asyncStep.Resume);
+            foreach (var resume in asyncStep.Resumes)
+            {
+                _breakpoints.Remove(resume);
+            }
+
             _ = asyncStep.StateMachine?.Dispose();
         }
     }

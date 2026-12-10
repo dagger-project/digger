@@ -348,10 +348,86 @@ def attach():
     debuggee.kill()
 
 
+def dap_polish_and_project_launch():
+    print("DAP polish: project launch, filter, context, breakpointLocations, stepInTargets, modules paging, tasks, restart, ps")
+    project_path = os.path.join(smoke.ROOT, "samples", "HelloDebug", "HelloDebug.csproj")
+    client = start(
+        {"project": project_path, "noBuild": True},
+        breakpoints=[{"line": line_of("step into here")}, {"line": line_of("breakpoint inside async")}],
+    )
+    stopped = client.wait_event("stopped")
+    thread_id = stopped["body"]["threadId"]
+    frame, _ = smoke.top_frame(client, thread_id)
+    check(frame["line"] == line_of("step into here"), f"project launch hits breakpoint (line {frame['line']})")
+
+    # Variables filter: indexed vs named on List<int>
+    names = smoke.locals_of(client, frame["id"])
+    numbers_ref = names["numbers"]["variablesReference"]
+    check(names["numbers"].get("namedVariables") == 1, f"List reports namedVariables=1 ({names['numbers']})")
+    indexed = client.request("variables", {"variablesReference": numbers_ref, "filter": "indexed", "start": 0, "count": 2})["body"]["variables"]
+    check([v["name"] for v in indexed] == ["[0]", "[1]"], f"indexed filter excludes Raw View ({[v['name'] for v in indexed]})")
+    named = client.request("variables", {"variablesReference": numbers_ref, "filter": "named"})["body"]["variables"]
+    check([v["name"] for v in named] == ["Raw View"], f"named filter returns Raw View ({[v['name'] for v in named]})")
+
+    # Evaluate context: clipboard returns unquoted string
+    clip = client.request("evaluate", {"expression": "person.Name", "frameId": frame["id"], "context": "clipboard"})
+    check(clip["success"] and clip["body"]["result"] == "Ada", f"clipboard evaluate unquotes string ({clip['body']})")
+
+    # String setVariable (reacquires reference after NewString func-eval)
+    scopes = client.request("scopes", {"frameId": frame["id"]})["body"]["scopes"]
+    set_str = client.request("setVariable", {"variablesReference": scopes[0]["variablesReference"], "name": "text", "value": '"C:\\\\new\\\\path"'})
+    check(set_str["success"] and set_str["body"]["value"] == '"C:\\\\new\\\\path"', f"setVariable string ({set_str})")
+
+    # Modules pagination
+    paged_mods = client.request("modules", {"startModule": 0, "moduleCount": 2})["body"]
+    check(len(paged_mods["modules"]) == 2 and paged_mods["totalModules"] >= 2, f"modules pagination ({len(paged_mods['modules'])}/{paged_mods['totalModules']})")
+
+    # Breakpoint locations + column breakpoint on lambda
+    lambda_line = line_of("numbers.Select(n => n * number)")
+    locs = client.request("breakpointLocations", {"source": {"path": SOURCE}, "line": lambda_line})["body"]["breakpoints"]
+    check(len(locs) >= 2, f"breakpointLocations finds lambda columns ({locs})")
+
+    # stepInTargets + stepIn with targetId
+    targets = client.request("stepInTargets", {"frameId": frame["id"]})["body"]["targets"]
+    add_target = next((t for t in targets if "Add" in t["label"]), None)
+    check(add_target is not None, f"stepInTargets finds Add ({targets})")
+    if add_target:
+        step_resp = client.request("stepIn", {"threadId": thread_id, "targetId": add_target["id"]})
+        check(step_resp["success"], f"stepIn targetId accepted ({step_resp.get('message')})")
+        stopped = client.wait_event("stopped")
+        frame, _ = smoke.top_frame(client, stopped["body"]["threadId"])
+        check("Add" in frame["name"], f"stepIn with targetId lands in Add ({frame['name']})")
+
+    # Continue into ComputeAsync (after await Task.Delay) to verify !tasks and digger/tasks
+    client.request("continue", {"threadId": stopped["body"]["threadId"]})
+    stopped = client.wait_event("stopped")
+    frame, _ = smoke.top_frame(client, stopped["body"]["threadId"])
+    repl_tasks = client.request("evaluate", {"expression": "!tasks", "frameId": frame["id"], "context": "repl"})
+    check(repl_tasks["success"] and "Task 1" in repl_tasks["body"]["result"], f"repl !tasks ({repl_tasks['body']['result']})")
+    dap_tasks = client.request("digger/tasks", {"all": False})
+    check(dap_tasks["success"] and len(dap_tasks["body"]["tasks"]) >= 2, f"digger/tasks request ({len(dap_tasks['body']['tasks'])} tasks)")
+
+    # Cancel request succeeds cleanly
+    cancel_resp = client.request("cancel", {})
+    check(cancel_resp["success"], "cancel request succeeds")
+
+    # Restart keeps breakpoints and stops at step-into line again
+    restart_resp = client.request("restart", {})
+    check(restart_resp["success"], f"restart succeeds ({restart_resp.get('message')})")
+    stopped = client.wait_event("stopped")
+    frame, _ = smoke.top_frame(client, stopped["body"]["threadId"])
+    check(frame["line"] == line_of("step into here"), f"restart hits breakpoint again (line {frame['line']})")
+
+    # digger ps --json discovers the running debuggee
+    ps = subprocess.run([smoke.ADAPTER, "ps", "--json"], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    check(ps.returncode == 0 and ("HelloDebug" in ps.stdout or "dotnet" in ps.stdout), f"digger ps --json ({ps.returncode})")
+    finish(client)
+
+
 if __name__ == "__main__":
     for scenario in (stop_at_entry, function_breakpoint_and_logpoint, step_over_await, extras, integrated_terminal,
                      set_next_statement_and_completions, lazy_properties, source_file_map, symbol_server_and_source_link, unhandled_exception, exception_filter_condition,
-                     pause_and_resume, attach):
+                     pause_and_resume, attach, dap_polish_and_project_launch):
         try:
             scenario()
         except SystemExit as error:

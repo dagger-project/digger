@@ -34,11 +34,22 @@ public sealed record NamedValue(string Name)
     public bool IsLazy { get; init; }
 }
 
+/// <summary>Subset of children requested by a DAP <c>variables</c> request.</summary>
+public enum VariableFilter
+{
+    All,
+    Indexed,
+    Named,
+}
+
 /// <summary>Something that can be expanded in the variables view.</summary>
 public interface IVariableContainer
 {
     /// <summary>Number of indexed children (arrays and collections), or 0.</summary>
     int IndexedCount { get; }
+
+    /// <summary>Number of named children (e.g. "Raw View" on a collection), or 0 if unknown/uncounted.</summary>
+    int NamedCount => 0;
 
     /// <summary>Whether the presenter should sort children by name (groups stay last).</summary>
     bool SortByName => false;
@@ -47,7 +58,7 @@ public interface IVariableContainer
     /// Children in [start, start+count); unpaged containers ignore the range. The sequence is
     /// consumed lazily and each child is formatted before the next is produced.
     /// </summary>
-    IEnumerable<NamedValue> GetChildren(int start, int count);
+    IEnumerable<NamedValue> GetChildren(int start, int count, VariableFilter filter = VariableFilter.All);
 }
 
 /// <summary>
@@ -79,6 +90,8 @@ public sealed record VariableView(string Name, string Value)
     public int Reference { get; init; }
 
     public int IndexedCount { get; init; }
+
+    public int NamedCount { get; init; }
 
     public string? EvaluateName { get; init; }
 

@@ -111,11 +111,41 @@ public sealed class SymbolReader : IDisposable
 
     // ---- Line -> IL --------------------------------------------------------------------
 
+    /// <summary>All valid breakpoint locations (including lambdas/statements) in <paramref name="path"/> between <paramref name="startLine"/> and <paramref name="endLine"/>.</summary>
+    public List<SourceLocation> GetBreakpointLocations(string path, int startLine, int endLine)
+    {
+        var document = FindDocument(path);
+        if (document.IsNil)
+        {
+            return [];
+        }
+
+        var points = GetDocumentIndex().GetValueOrDefault(document);
+        if (points is null || points.Count == 0)
+        {
+            return [];
+        }
+
+        var documentName = _pdb.GetString(_pdb.GetDocument(document).Name);
+        var seen = new HashSet<(int Line, int Column)>();
+        var result = new List<SourceLocation>();
+        foreach (var (_, point) in points)
+        {
+            if (point.StartLine >= startLine && point.StartLine <= endLine && seen.Add((point.StartLine, point.StartColumn)))
+            {
+                result.Add(new SourceLocation(documentName, point.StartLine, point.StartColumn, point.EndLine, point.EndColumn));
+            }
+        }
+
+        result.Sort(static (a, b) => a.StartLine != b.StartLine ? a.StartLine.CompareTo(b.StartLine) : a.StartColumn.CompareTo(b.StartColumn));
+        return result;
+    }
+
     /// <summary>
-    /// Maps a 1-based source line to IL. Prefers a sequence point that spans the line,
-    /// otherwise binds to the next line that has code (like Visual Studio does).
+    /// Maps a 1-based source line (and optional 1-based column) to IL. Prefers a sequence
+    /// point that spans the line, otherwise binds to the next line that has code (like Visual Studio does).
     /// </summary>
-    public BreakpointResolution? ResolveBreakpoint(string path, int line)
+    public BreakpointResolution? ResolveBreakpoint(string path, int line, int? column = null)
     {
         var document = FindDocument(path);
         if (document.IsNil)
@@ -174,22 +204,16 @@ public sealed class SymbolReader : IDisposable
             return null;
         }
 
-        // Among sequence points on the target line, the left-most statement wins; this
-        // binds to the enclosing statement rather than a lambda body on the same line.
-        var minColumn = int.MaxValue;
-        foreach (var (_, point) in points)
-        {
-            if (point.StartLine == targetLine && point.StartColumn < minColumn)
-            {
-                minColumn = point.StartColumn;
-            }
-        }
+        // Pick the column on targetLine: when the client requested a column, prefer a sequence
+        // point containing it (or the nearest one starting at/after it); otherwise the left-most
+        // statement wins so line breakpoints bind to the enclosing statement rather than a lambda.
+        var targetColumn = ChooseColumn(points, targetLine, column);
 
         var targets = new List<BreakpointTarget>();
         SequencePoint chosen = default;
         foreach (var (method, point) in points)
         {
-            if (point.StartLine != targetLine || point.StartColumn != minColumn)
+            if (point.StartLine != targetLine || point.StartColumn != targetColumn)
             {
                 continue;
             }
@@ -210,6 +234,59 @@ public sealed class SymbolReader : IDisposable
         return new BreakpointResolution(
             new SourceLocation(documentName, chosen.StartLine, chosen.StartColumn, chosen.EndLine, chosen.EndColumn),
             targets);
+    }
+
+    private static int ChooseColumn(List<(uint Method, SequencePoint Point)> points, int targetLine, int? column)
+    {
+        if (column is > 0 and var requested)
+        {
+            // 1. Innermost sequence point on targetLine whose column span contains the requested column.
+            SequencePoint? containing = null;
+            foreach (var (_, point) in points)
+            {
+                if (point.StartLine == targetLine && point.StartColumn <= requested
+                    && (point.EndLine > targetLine || requested <= point.EndColumn))
+                {
+                    var span = point.EndLine == targetLine ? point.EndColumn - point.StartColumn : int.MaxValue;
+                    var bestSpan = containing is { } c ? (c.EndLine == targetLine ? c.EndColumn - c.StartColumn : int.MaxValue) : int.MaxValue;
+                    if (containing is null || span < bestSpan || (span == bestSpan && point.StartColumn > containing.Value.StartColumn))
+                    {
+                        containing = point;
+                    }
+                }
+            }
+
+            if (containing is { } hit)
+            {
+                return hit.StartColumn;
+            }
+
+            // 2. Otherwise the first sequence point at or after the requested column on targetLine.
+            var nextColumn = int.MaxValue;
+            foreach (var (_, point) in points)
+            {
+                if (point.StartLine == targetLine && point.StartColumn >= requested && point.StartColumn < nextColumn)
+                {
+                    nextColumn = point.StartColumn;
+                }
+            }
+
+            if (nextColumn != int.MaxValue)
+            {
+                return nextColumn;
+            }
+        }
+
+        var minColumn = int.MaxValue;
+        foreach (var (_, point) in points)
+        {
+            if (point.StartLine == targetLine && point.StartColumn < minColumn)
+            {
+                minColumn = point.StartColumn;
+            }
+        }
+
+        return minColumn;
     }
 
     private Dictionary<DocumentHandle, List<(uint, SequencePoint)>> GetDocumentIndex()

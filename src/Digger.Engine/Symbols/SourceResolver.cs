@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using Digger.Engine.Infrastructure;
 using Digger.Engine.Runtime;
 
@@ -33,6 +34,20 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
     private readonly List<(string From, string To, string ToNormalized)> _map = SortedMap(sourceFileMap);
     private readonly Dictionary<(ulong Module, string Document), string> _resolved = [];
     private readonly Dictionary<string, string> _localToDocument = new(PathComparer);
+    private CancellationTokenSource? _activeDownload;
+
+    /// <summary>Any thread: cancels an in-flight Source Link download.</summary>
+    public void CancelPending()
+    {
+        try
+        {
+            Volatile.Read(ref _activeDownload)?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Finished between read and cancel.
+        }
+    }
 
     public static string CacheDirectory { get; } = Path.Combine(
         Environment.GetEnvironmentVariable("XDG_CACHE_HOME") is { Length: > 0 } xdg
@@ -116,13 +131,24 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
                 }
 
                 Log.Info($"Source Link: downloading {url}");
-                var bytes = Http.GetByteArrayAsync(url).GetAwaiter().GetResult();
+                using var cancel = new CancellationTokenSource();
+                Volatile.Write(ref _activeDownload, cancel);
+                byte[] bytes;
+                try
+                {
+                    bytes = Http.GetByteArrayAsync(url, cancel.Token).GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    _ = Interlocked.CompareExchange(ref _activeDownload, null, cancel);
+                }
+
                 _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 File.WriteAllBytes(path, bytes);
                 return path;
             }
         }
-        catch (Exception ex) when (ex is IOException or HttpRequestException or UnauthorizedAccessException or System.Threading.Tasks.TaskCanceledException)
+        catch (Exception ex) when (ex is IOException or HttpRequestException or UnauthorizedAccessException or OperationCanceledException)
         {
             Log.Warn($"Could not get source for '{document}': {ex.Message}");
         }

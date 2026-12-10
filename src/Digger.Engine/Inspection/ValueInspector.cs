@@ -872,7 +872,7 @@ public sealed partial class ValueInspector(ModuleRegistry modules, FuncEvaluator
             return GetFieldValue(value, handle, "hasValue") is { } hasValue
                 && ReadPrimitive(hasValue, CorElementType.Boolean) is true
                 && GetFieldValue(value, handle, "value") is { } inner
-                    ? CreateContainer(Analyze(inner), evaluateName is null ? null : evaluateName + ".Value", thread, new FixedValueSource(inner))
+                    ? CreateContainer(Analyze(inner), evaluateName is null ? null : evaluateName + ".Value", thread, new NullableValueSource(source, handle))
                     : null;
         }
 
@@ -1047,10 +1047,17 @@ public sealed partial class ValueInspector(ModuleRegistry modules, FuncEvaluator
 
     internal static string? Member(string? parent, string name) => parent is null ? null : parent + "." + name;
 
+    /// <summary>Re-reads the inner <c>value</c> field of a <c>Nullable&lt;T&gt;</c> after func-evals.</summary>
+    private sealed class NullableValueSource(IValueSource outer, TypeHandle nullableType) : IValueSource
+    {
+        public ICorDebugValue? Resolve() =>
+            outer.Resolve() is { } raw ? GetFieldValue(Analyze(raw), nullableType, "value") : null;
+    }
+
     // ---- Assignment -------------------------------------------------------------------
 
     /// <summary>Writes a primitive, null, or (via func-eval) a string into <paramref name="target"/>.</summary>
-    public unsafe string? TryAssign(ICorDebugValue target, string text, ICorDebugThread? thread)
+    public unsafe string? TryAssign(ICorDebugValue target, string text, ICorDebugThread? thread, Func<ICorDebugValue?>? reacquireTarget = null)
     {
         text = text.Trim();
         if (target is ICorDebugReferenceValue reference)
@@ -1064,19 +1071,21 @@ public sealed partial class ValueInspector(ModuleRegistry modules, FuncEvaluator
             if (text.Length >= 2 && text[0] == '"' && text[^1] == '"' && thread is not null
                 && (referenceType is CorElementType.String or CorElementType.Class or CorElementType.Object))
             {
-                var created = evaluator.NewString(thread, Unquote(text));
+                var created = evaluator.NewString(thread, UnquoteCSharpString(text));
                 if (created is not { Succeeded: true, Value: ICorDebugReferenceValue newString }
                     || newString.GetValue(out var address) < 0)
                 {
                     return created.Error ?? "Could not create the string.";
                 }
 
-                return reference.SetValue(address) >= 0 ? null : "Assignment failed.";
+                // NewString ran a func-eval, which can neuter the original ICorDebugReferenceValue.
+                var fresh = reacquireTarget?.Invoke() as ICorDebugReferenceValue ?? reference;
+                return fresh.SetValue(address) >= 0 ? null : "Assignment failed.";
             }
 
             var info = Analyze(target);
             return info.Target is not null && info.Target is not ICorDebugReferenceValue
-                ? TryAssign(info.Target, text, thread)
+                ? TryAssign(info.Target, text, thread, reacquireTarget)
                 : "Only primitives, strings and null can be assigned.";
         }
 
@@ -1093,8 +1102,44 @@ public sealed partial class ValueInspector(ModuleRegistry modules, FuncEvaluator
         return generic.SetValue(&bits) >= 0 ? null : "Assignment failed.";
     }
 
-    private static string Unquote(string text) =>
-        System.Text.RegularExpressions.Regex.Unescape(text[1..^1]);
+    internal static string UnquoteCSharpString(string text)
+    {
+        var inner = text.AsSpan(1, text.Length - 2);
+        var builder = new StringBuilder(inner.Length);
+        for (var i = 0; i < inner.Length; i++)
+        {
+            if (inner[i] != '\\' || i + 1 >= inner.Length)
+            {
+                _ = builder.Append(inner[i]);
+                continue;
+            }
+
+            i++;
+            switch (inner[i])
+            {
+                case 'n': _ = builder.Append('\n'); break;
+                case 'r': _ = builder.Append('\r'); break;
+                case 't': _ = builder.Append('\t'); break;
+                case '0': _ = builder.Append('\0'); break;
+                case 'a': _ = builder.Append('\a'); break;
+                case 'b': _ = builder.Append('\b'); break;
+                case 'f': _ = builder.Append('\f'); break;
+                case 'v': _ = builder.Append('\v'); break;
+                case '\\': _ = builder.Append('\\'); break;
+                case '"': _ = builder.Append('"'); break;
+                case '\'': _ = builder.Append('\''); break;
+                case 'u' when i + 4 < inner.Length && ushort.TryParse(inner.Slice(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var codeUnit):
+                    _ = builder.Append((char)codeUnit);
+                    i += 4;
+                    break;
+                default:
+                    _ = builder.Append('\\').Append(inner[i]);
+                    break;
+            }
+        }
+
+        return builder.ToString();
+    }
 
     internal static bool TryParsePrimitive(string text, CorElementType elementType, out ulong bits)
     {

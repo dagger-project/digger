@@ -34,6 +34,12 @@ public sealed record InitializeArguments
 public sealed record LaunchArguments
 {
     public string? Program { get; set; }
+    public string? Project { get; set; }
+    public string? Configuration { get; set; }
+    public string? Framework { get; set; }
+    public bool NoBuild { get; set; }
+    public string? LaunchProfile { get; set; }
+    public string? TestFilter { get; set; }
     public List<string>? Args { get; set; }
     public string? Cwd { get; set; }
     public Dictionary<string, string?>? Env { get; set; }
@@ -135,6 +141,43 @@ public sealed record ThreadArguments
 {
     public int ThreadId { get; set; }
     public bool SingleThread { get; set; }
+    public int? TargetId { get; set; }
+}
+
+public sealed record StepInTargetsArguments
+{
+    public int FrameId { get; set; }
+}
+
+public sealed record BreakpointLocationsArguments
+{
+    public required Source Source { get; set; }
+    public int Line { get; set; }
+    public int? Column { get; set; }
+    public int? EndLine { get; set; }
+    public int? EndColumn { get; set; }
+}
+
+public sealed record ModulesArguments
+{
+    public int? StartModule { get; set; }
+    public int? ModuleCount { get; set; }
+}
+
+public sealed record CancelArguments
+{
+    public int? RequestId { get; set; }
+    public string? ProgressId { get; set; }
+}
+
+public sealed record RestartArguments
+{
+    public JsonElement? Arguments { get; set; }
+}
+
+public sealed record TasksArguments
+{
+    public bool All { get; set; }
 }
 
 public sealed record StackTraceArguments
@@ -240,8 +283,49 @@ public sealed record Capabilities
     public bool SupportsGotoTargetsRequest { get; init; }
     public bool SupportsCompletionsRequest { get; init; }
     public bool SupportsExceptionFilterOptions { get; init; }
+    public bool SupportsRestartRequest { get; init; }
+    public bool SupportsBreakpointLocationsRequest { get; init; }
+    public bool SupportsStepInTargetsRequest { get; init; }
+    public bool SupportsCancelRequest { get; init; }
     public List<string>? CompletionTriggerCharacters { get; init; }
 }
+
+public sealed record BreakpointLocation
+{
+    public int Line { get; init; }
+    public int? Column { get; init; }
+    public int? EndLine { get; init; }
+    public int? EndColumn { get; init; }
+}
+
+public sealed record BreakpointLocationsResponseBody(List<BreakpointLocation> Breakpoints);
+
+public sealed record StepInTarget
+{
+    public int Id { get; init; }
+    public required string Label { get; init; }
+    public int? Line { get; init; }
+    public int? Column { get; init; }
+    public int? EndLine { get; init; }
+    public int? EndColumn { get; init; }
+}
+
+public sealed record StepInTargetsResponseBody(List<StepInTarget> Targets);
+
+public sealed record DapTask
+{
+    public int Id { get; init; }
+    public int VirtualThreadId { get; init; }
+    public required string Name { get; init; }
+    public string? SourcePath { get; init; }
+    public int Line { get; init; }
+    public bool IsRunning { get; init; }
+    public int ThreadId { get; init; }
+    public bool IsUserCode { get; init; }
+    public string? AwaitedBy { get; init; }
+}
+
+public sealed record TasksResponseBody(List<DapTask> Tasks);
 
 public sealed record Breakpoint
 {
@@ -459,8 +543,17 @@ public sealed record ProcessEventBody
 [JsonSerializable(typeof(GotoTargetsArguments))]
 [JsonSerializable(typeof(GotoArguments))]
 [JsonSerializable(typeof(CompletionsArguments))]
+[JsonSerializable(typeof(StepInTargetsArguments))]
+[JsonSerializable(typeof(BreakpointLocationsArguments))]
+[JsonSerializable(typeof(ModulesArguments))]
+[JsonSerializable(typeof(CancelArguments))]
+[JsonSerializable(typeof(RestartArguments))]
+[JsonSerializable(typeof(TasksArguments))]
 [JsonSerializable(typeof(GotoTargetsResponseBody))]
 [JsonSerializable(typeof(CompletionsResponseBody))]
+[JsonSerializable(typeof(BreakpointLocationsResponseBody))]
+[JsonSerializable(typeof(StepInTargetsResponseBody))]
+[JsonSerializable(typeof(TasksResponseBody))]
 [JsonSerializable(typeof(Capabilities))]
 [JsonSerializable(typeof(BreakpointsResponseBody))]
 [JsonSerializable(typeof(ContinueResponseBody))]

@@ -610,6 +610,146 @@ public sealed class ModuleMetadata : IDisposable
     public bool IsGenericType(uint typeDefToken) =>
         Reader.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle(RowOf(typeDefToken))).GetGenericParameters().Count > 0;
 
+    /// <summary>Calls (<c>call</c>, <c>callvirt</c>, <c>newobj</c>) inside <paramref name="methodToken"/> in IL range [<paramref name="startOffset"/>, <paramref name="endOffset"/>).</summary>
+    public List<(uint Offset, string Label)> GetCallsInRange(uint methodToken, uint startOffset, uint endOffset)
+    {
+        var result = new List<(uint, string)>();
+        var method = GetMethod(methodToken);
+        if (method.RelativeVirtualAddress == 0)
+        {
+            return result;
+        }
+
+        var il = _peReader.GetMethodBody(method.RelativeVirtualAddress).GetILBytes();
+        if (il is null || il.Length == 0)
+        {
+            return result;
+        }
+
+        var limit = Math.Min((int)endOffset, il.Length);
+        var i = 0;
+        while (i < limit)
+        {
+            var offset = i;
+            var op = il[i++];
+            if (op == 0xFE)
+            {
+                if (i >= il.Length)
+                {
+                    break;
+                }
+
+                var second = il[i++];
+                i += TwoByteOperandSize(second);
+                continue;
+            }
+
+            if (op == 0x45) // switch
+            {
+                if (i + 4 > il.Length)
+                {
+                    break;
+                }
+
+                var count = BitConverter.ToInt32(il, i);
+                i += 4 + (count * 4);
+                continue;
+            }
+
+            if (op is 0x28 or 0x6F or 0x73) // call, callvirt, newobj
+            {
+                if (i + 4 > il.Length)
+                {
+                    break;
+                }
+
+                var token = BitConverter.ToInt32(il, i);
+                if (offset >= startOffset && DescribeCallTarget(token, isNewObj: op == 0x73) is { } label)
+                {
+                    result.Add(((uint)offset, label));
+                }
+
+                i += 4;
+                continue;
+            }
+
+            i += SingleByteOperandSize(op);
+        }
+
+        return result;
+    }
+
+    private string? DescribeCallTarget(int token, bool isNewObj)
+    {
+        var handle = MetadataTokens.EntityHandle(token);
+        if (handle.Kind == HandleKind.MethodSpecification)
+        {
+            handle = Reader.GetMethodSpecification((MethodSpecificationHandle)handle).Method;
+        }
+
+        string typeName;
+        string methodName;
+        if (handle.Kind == HandleKind.MethodDefinition)
+        {
+            var def = Reader.GetMethodDefinition((MethodDefinitionHandle)handle);
+            typeName = PrettifyTypeName(GetTypeName((uint)MetadataTokens.GetToken(def.GetDeclaringType())));
+            methodName = PrettifyMethodName(Reader.GetString(def.Name));
+        }
+        else if (handle.Kind == HandleKind.MemberReference)
+        {
+            var member = Reader.GetMemberReference((MemberReferenceHandle)handle);
+            methodName = PrettifyMethodName(Reader.GetString(member.Name));
+            typeName = DescribeEntityType(member.Parent);
+        }
+        else
+        {
+            return null;
+        }
+
+        if (isNewObj && methodName == ".ctor")
+        {
+            return $"new {ShortTypeName(typeName)}()";
+        }
+
+        var shortType = ShortTypeName(typeName);
+        return string.IsNullOrEmpty(shortType) ? methodName : $"{shortType}.{methodName}";
+    }
+
+    private string DescribeEntityType(EntityHandle parent) => parent.Kind switch
+    {
+        HandleKind.TypeDefinition => PrettifyTypeName(GetTypeName((uint)MetadataTokens.GetToken(parent))),
+        HandleKind.TypeReference => Reader.GetTypeReference((TypeReferenceHandle)parent) is var r
+            ? StripArity(Reader.GetString(r.Name))
+            : string.Empty,
+        HandleKind.TypeSpecification => string.Empty,
+        _ => string.Empty,
+    };
+
+    private static string ShortTypeName(string typeName)
+    {
+        var dot = typeName.LastIndexOf('.');
+        return dot < 0 ? typeName : typeName[(dot + 1)..];
+    }
+
+    private static int SingleByteOperandSize(byte op) => op switch
+    {
+        >= 0x0E and <= 0x13 or 0x1F or (>= 0x2B and <= 0x37) or 0xDE => 1,
+        0x20 or 0x22 or 0x27 or 0x28 or 0x29 or (>= 0x38 and <= 0x44)
+            or (>= 0x6F and <= 0x75) or 0x79 or (>= 0x7B and <= 0x81)
+            or 0x8C or 0x8D or 0x8F or (>= 0xA3 and <= 0xA5)
+            or 0xC2 or 0xC6 or 0xD0 or 0xDD => 4,
+        0x21 or 0x23 => 8,
+        _ => 0,
+    };
+
+    private static int TwoByteOperandSize(byte op) => op switch
+    {
+        0x12 or 0x19 => 1,
+        >= 0x09 and <= 0x0E => 2,
+        0x06 or 0x07 or 0x15 or 0x16 or 0x1C => 4,
+        _ => 0,
+    };
+
     public bool IsFlagsEnum(uint typeDefToken)
     {
         var type = Reader.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle(RowOf(typeDefToken)));

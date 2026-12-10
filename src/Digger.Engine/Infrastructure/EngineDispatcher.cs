@@ -12,6 +12,7 @@ public sealed class EngineDispatcher : IDisposable
 {
     private readonly BlockingCollection<Action> _queue = [];
     private readonly Thread _thread;
+    private volatile bool _disposed;
 
     public EngineDispatcher()
     {
@@ -21,22 +22,33 @@ public sealed class EngineDispatcher : IDisposable
 
     public bool IsEngineThread => Environment.CurrentManagedThreadId == _thread.ManagedThreadId;
 
-    public void Post(Action work)
+    public bool Post(Action work)
     {
-        if (!_queue.IsAddingCompleted)
+        if (_disposed)
         {
-            try
+            return false;
+        }
+
+        try
+        {
+            if (!_queue.IsAddingCompleted)
             {
                 _queue.Add(work);
-            }
-            catch (InvalidOperationException)
-            {
-                // Shutting down; work posted after completion is dropped.
+                return true;
             }
         }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            // Shutting down; work posted after completion/disposal is dropped.
+        }
+
+        return false;
     }
 
-    /// <summary>Runs <paramref name="work"/> on the engine thread and blocks until it finishes.</summary>
+    /// <summary>
+    /// Runs <paramref name="work"/> on the engine thread and blocks until it finishes.
+    /// Returns without running if the dispatcher is already shutting down.
+    /// </summary>
     public void Invoke(Action work)
     {
         if (IsEngineThread)
@@ -47,21 +59,25 @@ public sealed class EngineDispatcher : IDisposable
 
         using var done = new ManualResetEventSlim();
         Exception? failure = null;
-        Post(() =>
+        if (!Post(() =>
+            {
+                try
+                {
+                    work();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            }))
         {
-            try
-            {
-                work();
-            }
-            catch (Exception ex)
-            {
-                failure = ex;
-            }
-            finally
-            {
-                done.Set();
-            }
-        });
+            return;
+        }
+
         done.Wait();
         if (failure is not null)
         {
@@ -88,6 +104,12 @@ public sealed class EngineDispatcher : IDisposable
     /// <summary>Stops accepting work, drains what is queued, and waits for the engine thread.</summary>
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _queue.CompleteAdding();
         if (IsEngineThread)
         {

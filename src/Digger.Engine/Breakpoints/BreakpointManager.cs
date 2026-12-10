@@ -40,6 +40,8 @@ public sealed class UserBreakpoint
 
     public int Line { get; set; }
 
+    public int? Column { get; init; }
+
     public string? FunctionName { get; init; }
 
     public string? Condition { get; set; }
@@ -88,7 +90,7 @@ public sealed class BreakpointManager(ModuleRegistry modules)
         var result = new List<UserBreakpoint>(specs.Count);
         foreach (var spec in specs)
         {
-            var existing = previous.Find(b => b.Line == spec.Line && !result.Contains(b));
+            var existing = previous.Find(b => b.Line == spec.Line && b.Column == spec.Column && !result.Contains(b));
             if (existing is not null)
             {
                 existing.Condition = spec.Condition;
@@ -102,6 +104,7 @@ public sealed class BreakpointManager(ModuleRegistry modules)
             {
                 Path = path,
                 Line = spec.Line,
+                Column = spec.Column,
                 Condition = spec.Condition,
                 HitCondition = spec.HitCondition,
                 LogMessage = spec.LogMessage,
@@ -276,6 +279,28 @@ public sealed class BreakpointManager(ModuleRegistry modules)
         }
     }
 
+    /// <summary>Drops all bound native handles while preserving user breakpoints for a session restart.</summary>
+    public void ResetBindingsForRestart()
+    {
+        foreach (var breakpoint in _sourceBreakpoints.Values)
+        {
+            foreach (var item in breakpoint)
+            {
+                item.Bound.Clear();
+                item.HitCount = 0;
+            }
+        }
+
+        foreach (var breakpoint in _functionBreakpoints)
+        {
+            breakpoint.Bound.Clear();
+            breakpoint.HitCount = 0;
+        }
+
+        _internalBreakpoints.Clear();
+        _byLocation.Clear();
+    }
+
     private IEnumerable<UserBreakpoint> AllBreakpoints()
     {
         foreach (var list in _sourceBreakpoints.Values)
@@ -307,7 +332,7 @@ public sealed class BreakpointManager(ModuleRegistry modules)
         var bound = false;
         if (breakpoint.Kind == BreakpointKind.Source && module.Symbols is { } symbols && breakpoint.Path is { } path)
         {
-            if (symbols.ResolveBreakpoint(path, breakpoint.Line) is not { } resolution)
+            if (symbols.ResolveBreakpoint(path, breakpoint.Line, breakpoint.Column) is not { } resolution)
             {
                 return false;
             }
