@@ -414,13 +414,14 @@ internal sealed partial class Repl
     /// <summary>Paths under the working directory are shown relative to it, like Delve.</summary>
     private static string DisplayPath(string path)
     {
-        var cwd = Environment.CurrentDirectory.TrimEnd('/') + "/";
-        return path.StartsWith(cwd, StringComparison.Ordinal) ? "./" + path[cwd.Length..] : path;
+        var cwd = Environment.CurrentDirectory.Replace('\\', '/').TrimEnd('/') + "/";
+        var normalized = path.Replace('\\', '/');
+        return normalized.StartsWith(cwd, PathComparison) ? "./" + normalized[cwd.Length..] : path;
     }
 
     // ---- Source listing -----------------------------------------------------------------
 
-    private readonly Dictionary<string, string[]?> _sourceCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string[]?> _sourceCache = new(PathComparer);
 
     private string[]? ReadSource(string path)
     {

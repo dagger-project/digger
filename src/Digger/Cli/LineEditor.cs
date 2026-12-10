@@ -27,7 +27,7 @@ internal sealed class LineEditor
     {
         _historyPath = historyPath;
         _interactive = !Console.IsInputRedirected && !Console.IsOutputRedirected
-            && Environment.GetEnvironmentVariable("TERM") is not ("dumb" or null or "");
+            && (OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("TERM") is not ("dumb" or null or ""));
         LoadHistory();
     }
 

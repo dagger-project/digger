@@ -270,7 +270,7 @@ internal sealed partial class Repl
             : throw new InvalidOperationException("Set $EDITOR (or $DIGGER_EDITOR) to the editor to open.");
 
         var command = TerminalCommand.SplitFlags(editor);
-        var name = Path.GetFileName(command[0]);
+        var name = Path.GetFileNameWithoutExtension(command[0]).ToLowerInvariant();
         var lineText = line.ToString(CultureInfo.InvariantCulture);
         var info = new ProcessStartInfo(command[0]) { UseShellExecute = false };
         foreach (var argument in command.Skip(1))

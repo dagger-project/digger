@@ -8,18 +8,20 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import queue
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ADAPTER = next((a for a in sys.argv[1:] if not a.startswith("--")), os.path.join(ROOT, "artifacts/bin/Digger/debug/digger"))
+DEFAULT_ADAPTER = os.path.join(ROOT, "artifacts", "bin", "Digger", "debug", "digger.exe" if sys.platform == "win32" else "digger")
+ADAPTER = next((a for a in sys.argv[1:] if not a.startswith("--")), DEFAULT_ADAPTER)
 VERBOSE = "--verbose" in sys.argv
-PROGRAM = os.path.join(ROOT, "artifacts/bin/HelloDebug/debug/HelloDebug.dll")
-SOURCE = os.path.join(ROOT, "samples/HelloDebug/Program.cs")
+PROGRAM = os.path.join(ROOT, "artifacts", "bin", "HelloDebug", "debug", "HelloDebug.dll")
+SOURCE = os.path.join(ROOT, "samples", "HelloDebug", "Program.cs")
 
 
 def line_of(marker, source=None):
-    with open(source or SOURCE) as f:
+    with open(source or SOURCE, encoding="utf-8") as f:
         for number, text in enumerate(f, 1):
             if marker in text:
                 return number
@@ -28,7 +30,7 @@ def line_of(marker, source=None):
 
 class Client:
     def __init__(self):
-        log = os.environ.get("DIGGER_SMOKE_LOG", "/tmp/digger-smoke.log")
+        log = os.environ.get("DIGGER_SMOKE_LOG", os.path.join(tempfile.gettempdir(), "digger-smoke.log"))
         self.proc = subprocess.Popen([ADAPTER, "dap", f"--log={log}", "--trace"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.seq = 0
         self.events = queue.Queue()
@@ -149,7 +151,7 @@ def main():
     thread_id = stopped["body"]["threadId"]
     check(stopped["body"]["reason"] == "breakpoint", f"stopped at breakpoint (reason={stopped['body']['reason']})")
     frame, frames = top_frame(client, thread_id)
-    check(frame["line"] == bp_sum and frame["source"]["path"] == SOURCE, f"top frame at line {bp_sum} (got {frame['line']})")
+    check(frame["line"] == bp_sum and os.path.normcase(frame["source"]["path"]) == os.path.normcase(SOURCE), f"top frame at line {bp_sum} (got {frame['line']})")
     check("Main" in frame["name"], f"frame name '{frame['name']}'")
     names = locals_of(client, frame["id"])
     if VERBOSE:

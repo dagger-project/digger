@@ -114,9 +114,16 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         {
             LaunchInTerminal(terminal, Path.GetFileName(program), workingDirectory, command, launch.Environment);
         }
-        else if (launch.IsolateFromTerminal && !OperatingSystem.IsWindows())
+        else if (launch.IsolateFromTerminal)
         {
-            LaunchIsolated(CommandLine.Build(command[0], command[1..]), workingDirectory, launch.Environment);
+            if (OperatingSystem.IsWindows())
+            {
+                LaunchIsolatedWindows(CommandLine.Build(command[0], command[1..]), workingDirectory, launch.Environment);
+            }
+            else
+            {
+                LaunchIsolated(CommandLine.Build(command[0], command[1..]), workingDirectory, launch.Environment);
+            }
         }
         else
         {
@@ -172,6 +179,40 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
             Log.Warn($"setpgid({_processId}) failed (errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}); Ctrl-C will reach the program too");
         }
 
+        StartExitWatcher(_processId);
+    }
+
+    /// <summary>
+    /// Windows counterpart to <see cref="LaunchIsolated"/>: temporarily points STD_INPUT_HANDLE
+    /// at NUL while creating the child so it does not compete with the terminal REPL for stdin.
+    /// </summary>
+    private void LaunchIsolatedWindows(string commandLine, string workingDirectory, IReadOnlyDictionary<string, string?>? environment)
+    {
+        var savedStdin = Kernel32.GetStdHandle(Kernel32.STD_INPUT_HANDLE);
+        var nul = Kernel32.OpenNullInput(inheritable: true);
+        try
+        {
+            if (Kernel32.IsValidHandle(nul))
+            {
+                _ = Kernel32.SetStdHandle(Kernel32.STD_INPUT_HANDLE, nul);
+            }
+
+            _launcher = RuntimeLauncher.Launch(commandLine, workingDirectory, environment, OnRuntimeStarted);
+        }
+        finally
+        {
+            if (Kernel32.IsValidHandle(savedStdin))
+            {
+                _ = Kernel32.SetStdHandle(Kernel32.STD_INPUT_HANDLE, savedStdin);
+            }
+
+            if (Kernel32.IsValidHandle(nul))
+            {
+                _ = Kernel32.CloseHandle(nul);
+            }
+        }
+
+        _processId = (int)_launcher.ProcessId;
         StartExitWatcher(_processId);
     }
 
@@ -300,7 +341,7 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
             if (_launcher is not null && _processId > 0 && _process is null)
             {
                 // The runtime never started; kill the suspended process directly.
-                _ = Libc.kill(_processId, Libc.SIGKILL);
+                KillProcess(_processId);
             }
 
             return;
@@ -309,8 +350,20 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         var hr = _process.Terminate(1);
         if (hr < 0)
         {
-            Log.Warn($"ICorDebugProcess.Terminate failed (0x{hr:X8}); sending SIGKILL");
-            _ = Libc.kill(_processId, Libc.SIGKILL);
+            Log.Warn($"ICorDebugProcess.Terminate failed (0x{hr:X8}); killing process {_processId}");
+            KillProcess(_processId);
+        }
+    }
+
+    private static void KillProcess(int processId)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            _ = Kernel32.TryKillProcess(processId);
+        }
+        else
+        {
+            _ = Libc.kill(processId, Libc.SIGKILL);
         }
     }
 
@@ -496,13 +549,31 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
         }
 
         var threads = _process.GetThreads();
+        var fallbackManaged = 0;
         foreach (var thread in threads)
         {
-            if (thread.GetActiveFrame(out var frame) >= 0 && frame is ICorDebugILFrame
-                && thread.GetID(out var id) >= 0)
+            if (thread.GetID(out var id) < 0)
+            {
+                continue;
+            }
+
+            // A paused thread may sit in a native call (e.g. Thread.Sleep) with an internal
+            // frame on top, so walk its stack rather than checking only the active frame.
+            var frames = WalkStack(thread, (int)id);
+            if (frames.Exists(static f => f.IsUserCode))
             {
                 return (int)id;
             }
+
+            if (fallbackManaged == 0 && frames.Count > 0)
+            {
+                fallbackManaged = (int)id;
+            }
+        }
+
+        if (fallbackManaged != 0)
+        {
+            return fallbackManaged;
         }
 
         return threads.Count > 0 && threads[0].GetID(out var first) >= 0 ? (int)first : 0;
@@ -757,6 +828,28 @@ public sealed partial class DebugSession : ICallbackSink, IDisposable
     {
         if (OperatingSystem.IsWindows())
         {
+            // Open the handle while the debuggee is still suspended so its exit code cannot
+            // be lost even if it exits immediately after Resume.
+            var handle = Kernel32.OpenProcessForExit(processId);
+            if (!Kernel32.IsValidHandle(handle))
+            {
+                Log.Warn($"OpenProcess({processId}) failed (error {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()})");
+                return;
+            }
+
+            var windowsWatcher = new Thread(() =>
+            {
+                if (Kernel32.TryWaitForExitCode(handle, out var code))
+                {
+                    _exitCode = code;
+                    _exitCodeKnown.Set();
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "Digger exit watcher",
+            };
+            windowsWatcher.Start();
             return;
         }
 

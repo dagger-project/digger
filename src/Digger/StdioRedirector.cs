@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Digger.Engine.Infrastructure;
@@ -9,24 +10,27 @@ using Microsoft.Win32.SafeHandles;
 namespace Digger;
 
 /// <summary>
-/// Separates the protocol channel from the debuggee's stdio (Unix).
+/// Separates the protocol channel from the debuggee's stdio.
 ///
-/// dbgshim starts the debuggee with our file descriptors 0/1/2, and stdin/stdout carry the
-/// protocol. So before anything else we move the protocol to private descriptors, point fd 0
-/// at /dev/null and fds 1/2 at pipes, and turn whatever arrives on those pipes (the debuggee's
-/// output, or anything else written to our stdout/stderr) into DAP output events.
+/// dbgshim starts the debuggee with our stdio handles (fds 0/1/2 on Unix, standard handles on
+/// Windows), and stdin/stdout carry the protocol. So before anything else we move the protocol
+/// to private non-inheritable handles, point stdin at /dev/null (or NUL) and stdout/stderr at
+/// pipes, and turn whatever arrives on those pipes (the debuggee's output, or anything else
+/// written to our stdout/stderr) into DAP output events.
 /// </summary>
 internal sealed class StdioRedirector : IDisposable
 {
-    private readonly int _stdoutRead;
-    private readonly int _stderrRead;
+    private readonly nint _stdoutRead;
+    private readonly nint _stderrRead;
+    private readonly nint[] _windowsOwnedHandles;
 
-    private StdioRedirector(Stream input, Stream output, int stdoutRead, int stderrRead)
+    private StdioRedirector(Stream input, Stream output, nint stdoutRead, nint stderrRead, nint[]? windowsOwnedHandles = null)
     {
         ProtocolInput = input;
         ProtocolOutput = output;
         _stdoutRead = stdoutRead;
         _stderrRead = stderrRead;
+        _windowsOwnedHandles = windowsOwnedHandles ?? [];
     }
 
     public Stream ProtocolInput { get; }
@@ -37,7 +41,7 @@ internal sealed class StdioRedirector : IDisposable
     {
         if (OperatingSystem.IsWindows())
         {
-            return new StdioRedirector(Console.OpenStandardInput(), Console.OpenStandardOutput(), -1, -1);
+            return CreateWindows(protocolOnStdio);
         }
 
         var protocolIn = !protocolOnStdio ? -1 : CloseOnExec(Check(Libc.dup(0), "dup(0)"));
@@ -50,8 +54,8 @@ internal sealed class StdioRedirector : IDisposable
         var stdoutRead = RedirectToPipe(1);
         var stderrRead = RedirectToPipe(2);
 
-        Stream input = protocolIn < 0 ? Stream.Null : OpenFd(protocolIn, FileAccess.Read);
-        Stream output = protocolOut < 0 ? Stream.Null : OpenFd(protocolOut, FileAccess.Write);
+        Stream input = protocolIn < 0 ? Stream.Null : OpenHandle(protocolIn, FileAccess.Read);
+        Stream output = protocolOut < 0 ? Stream.Null : OpenHandle(protocolOut, FileAccess.Write);
         return new StdioRedirector(input, output, stdoutRead, stderrRead);
 
         static int RedirectToPipe(int target)
@@ -64,25 +68,98 @@ internal sealed class StdioRedirector : IDisposable
         }
     }
 
+    private static StdioRedirector CreateWindows(bool protocolOnStdio)
+    {
+        var currentProcess = Kernel32.GetCurrentProcess();
+        nint originalIn = 0;
+        nint originalOut = 0;
+        nint protocolIn = 0;
+        nint protocolOut = 0;
+
+        if (protocolOnStdio)
+        {
+            originalIn = Kernel32.GetStdHandle(Kernel32.STD_INPUT_HANDLE);
+            originalOut = Kernel32.GetStdHandle(Kernel32.STD_OUTPUT_HANDLE);
+            if (Kernel32.IsValidHandle(originalIn))
+            {
+                CheckWin32(
+                    Kernel32.DuplicateHandle(currentProcess, originalIn, currentProcess, out protocolIn, 0, bInheritHandle: false, Kernel32.DUPLICATE_SAME_ACCESS),
+                    "DuplicateHandle(stdin)");
+            }
+
+            if (Kernel32.IsValidHandle(originalOut))
+            {
+                CheckWin32(
+                    Kernel32.DuplicateHandle(currentProcess, originalOut, currentProcess, out protocolOut, 0, bInheritHandle: false, Kernel32.DUPLICATE_SAME_ACCESS),
+                    "DuplicateHandle(stdout)");
+            }
+        }
+
+        var nul = Kernel32.OpenNullInput(inheritable: true);
+        if (!Kernel32.IsValidHandle(nul))
+        {
+            throw new IOException($"CreateFileW(NUL) failed (error {Marshal.GetLastPInvokeError()}).");
+        }
+
+        CheckWin32(Kernel32.SetStdHandle(Kernel32.STD_INPUT_HANDLE, nul), "SetStdHandle(stdin)");
+        var (stdoutRead, stdoutWrite) = CreateInheritablePipe(Kernel32.STD_OUTPUT_HANDLE, "stdout");
+        var (stderrRead, stderrWrite) = CreateInheritablePipe(Kernel32.STD_ERROR_HANDLE, "stderr");
+
+        // Drop the original inheritable protocol handles so the debuggee cannot inherit them.
+        if (Kernel32.IsValidHandle(originalIn))
+        {
+            _ = Kernel32.CloseHandle(originalIn);
+        }
+
+        if (Kernel32.IsValidHandle(originalOut))
+        {
+            _ = Kernel32.CloseHandle(originalOut);
+        }
+
+        Stream input = !protocolOnStdio || !Kernel32.IsValidHandle(protocolIn)
+            ? Stream.Null
+            : OpenHandle(protocolIn, FileAccess.Read);
+        Stream output = !protocolOnStdio || !Kernel32.IsValidHandle(protocolOut)
+            ? Stream.Null
+            : OpenHandle(protocolOut, FileAccess.Write);
+
+        return new StdioRedirector(
+            input,
+            output,
+            stdoutRead,
+            stderrRead,
+            [nul, stdoutWrite, stderrWrite]);
+
+        static (nint Read, nint Write) CreateInheritablePipe(int stdHandle, string name)
+        {
+            CheckWin32(Kernel32.TryCreateInheritablePipe(out var read, out var write), $"CreatePipe({name})");
+            CheckWin32(Kernel32.SetStdHandle(stdHandle, write), $"SetStdHandle({name})");
+            return (read, write);
+        }
+    }
+
     /// <summary>Starts background readers that forward debuggee output.</summary>
     public void StartPumping(Action<string, string> onOutput)
     {
-        if (_stdoutRead >= 0)
+        if (IsReadable(_stdoutRead))
         {
             Pump(_stdoutRead, "stdout", onOutput);
         }
 
-        if (_stderrRead >= 0)
+        if (IsReadable(_stderrRead))
         {
             Pump(_stderrRead, "stderr", onOutput);
         }
     }
 
-    private static void Pump(int fd, string category, Action<string, string> onOutput)
+    private static bool IsReadable(nint handle) =>
+        OperatingSystem.IsWindows() ? Kernel32.IsValidHandle(handle) : handle >= 0;
+
+    private static void Pump(nint handle, string category, Action<string, string> onOutput)
     {
         var thread = new Thread(() =>
         {
-            using var stream = OpenFd(fd, FileAccess.Read);
+            using var stream = OpenHandle(handle, FileAccess.Read);
             var decoder = Encoding.UTF8.GetDecoder();
             var bytes = new byte[8192];
             var chars = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
@@ -112,8 +189,8 @@ internal sealed class StdioRedirector : IDisposable
 
     // The FileStream takes ownership of the handle.
 #pragma warning disable CA2000
-    private static FileStream OpenFd(int fd, FileAccess access) =>
-        new(new SafeFileHandle(fd, ownsHandle: true), access, bufferSize: 0);
+    private static FileStream OpenHandle(nint handle, FileAccess access) =>
+        new(new SafeFileHandle(handle, ownsHandle: true), access, bufferSize: 0);
 #pragma warning restore CA2000
 
     private static int CloseOnExec(int fd)
@@ -123,11 +200,26 @@ internal sealed class StdioRedirector : IDisposable
     }
 
     private static int Check(int result, string what) =>
-        result >= 0 ? result : throw new IOException($"{what} failed (errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}).");
+        result >= 0 ? result : throw new IOException($"{what} failed (errno {Marshal.GetLastPInvokeError()}).");
+
+    private static void CheckWin32(bool ok, string what)
+    {
+        if (!ok)
+        {
+            throw new IOException($"{what} failed (error {Marshal.GetLastPInvokeError()}).");
+        }
+    }
 
     public void Dispose()
     {
         ProtocolInput.Dispose();
         ProtocolOutput.Dispose();
+        foreach (var handle in _windowsOwnedHandles)
+        {
+            if (Kernel32.IsValidHandle(handle))
+            {
+                _ = Kernel32.CloseHandle(handle);
+            }
+        }
     }
 }

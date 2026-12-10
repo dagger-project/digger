@@ -34,7 +34,7 @@ netcoredbg), using source-generated COM bindings, and reads portable PDBs with
 | Editing | set primitives, strings and `null` |
 | Output | debuggee stdout/stderr and `Debugger.Log` forwarded as DAP output, or `"console": "integratedTerminal"` to run in the editor's terminal (stdin works); real exit codes |
 
-Platforms: Linux and macOS, x64 and arm64 (each release is smoke-tested on all four). Windows is not supported yet.
+Platforms: Linux, macOS and Windows, x64 and arm64.
 
 ## Quick start
 
@@ -42,7 +42,7 @@ Digger installs as a .NET tool (package `Digger.Debugger`, command `digger`).
 Requirements: the .NET 10 SDK.
 
 ```sh
-dotnet tool install -g Digger.Debugger  # NativeAOT build for linux/osx x64/arm64,
+dotnet tool install -g Digger.Debugger  # NativeAOT build for linux/osx/win x64/arm64,
                                         # framework-dependent fallback elsewhere
 scripts/install.sh                      # from this checkout: NativeAOT build (needs clang / Xcode tools)
 scripts/install.sh --jit                # from this checkout: framework-dependent build, no clang needed
@@ -389,7 +389,6 @@ scripts/pack.sh     build the tool packages locally (CI publishes them)
 
 Good next steps, roughly in order of value:
 
-* **Windows**: dbgshim works there, but stdio redirection and exit-code handling are Unix-only.
 * **`DebuggerTypeProxy`** attributes (`DebuggerDisplay` is supported).
 * **Debugging tests from editors** (a Zed debug locator for test projects; `digger test` covers the terminal).
 * **Evaluator**: casts, `typeof`, generic methods, lambdas, argument conversions (an `int` passed to a `long` parameter).

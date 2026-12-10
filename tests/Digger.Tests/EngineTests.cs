@@ -69,6 +69,42 @@ public sealed class EngineTests
     [Fact]
     public void TypeNames_DropCompilerGeneratedSegments() =>
         Assert.Equal("App.Program", ModuleMetadata.PrettifyTypeName("App.Program.<>c__DisplayClass0_0"));
+
+    [Fact]
+    public void SourceResolver_MapsBackslashAndMixedSlashPaths()
+    {
+        var map = new Dictionary<string, string>(System.StringComparer.Ordinal)
+        {
+            [@"C:\build\repo"] = @"D:\local\repo",
+        };
+        var resolver = new SourceResolver(map, sourceLink: false);
+        var mapped = resolver.Resolve(null, @"C:\build\repo\src\Program.cs");
+        var expected = System.OperatingSystem.IsWindows()
+            ? @"D:\local\repo\src\Program.cs"
+            : @"D:\local\repo/src/Program.cs";
+        Assert.Equal(expected, mapped);
+
+        // Reverse mapping should normalize slashes (and case on Windows), returning the recorded
+        // PDB path for already-resolved files and the mapped prefix for unseen files.
+        Assert.Equal(@"C:\build\repo\src\Program.cs", resolver.ToDocumentPath("D:/local/repo/src/Program.cs"));
+        Assert.Equal("C:/build/repo/src/Other.cs", resolver.ToDocumentPath("D:/local/repo/src/Other.cs"));
+    }
+
+    [Fact]
+    public void BreakpointManager_NormalizesWindowsPathKeys()
+    {
+        using var registry = new ModuleRegistry();
+        var manager = new BreakpointManager(registry);
+        var first = manager.SetSourceBreakpoints(@"C:\Repo\Program.cs", [new SourceBreakpointSpec(10)]);
+        var id = Assert.Single(first).Id;
+
+        if (System.OperatingSystem.IsWindows())
+        {
+            var same = manager.SetSourceBreakpoints("c:/repo/program.cs", [new SourceBreakpointSpec(10)]);
+            Assert.Equal(id, Assert.Single(same).Id);
+            Assert.Empty(manager.SetSourceBreakpoints("C:/Repo/Program.cs", []));
+        }
+    }
 }
 
 public sealed class ExpressionParserTests

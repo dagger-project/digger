@@ -26,7 +26,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>digger</ToolCommandName>
     <PackageId>Digger.Debugger</PackageId>
-    <ToolPackageRuntimeIdentifiers>linux-x64;linux-arm64;osx-x64;osx-arm64;any</ToolPackageRuntimeIdentifiers>
+    <ToolPackageRuntimeIdentifiers>linux-x64;linux-arm64;osx-x64;osx-arm64;win-x64;win-arm64;any</ToolPackageRuntimeIdentifiers>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>debugger;dap;debug-adapter-protocol;coreclr;icordebug</PackageTags>
   </PropertyGroup>

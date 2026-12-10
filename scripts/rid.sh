@@ -4,6 +4,7 @@ detect_rid() {
   case "$(uname -s)" in
     Linux)  os=linux; if ldd --version 2>&1 | grep -qi musl; then os=linux-musl; fi ;;
     Darwin) os=osx ;;
+    MINGW*|MSYS*|CYGWIN*) os=win ;;
     *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
   esac
   case "$(uname -m)" in

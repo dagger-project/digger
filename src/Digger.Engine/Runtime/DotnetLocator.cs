@@ -42,7 +42,18 @@ public static class DotnetLocator
         }
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        foreach (var candidate in (ReadOnlySpan<string>)["/usr/share/dotnet/dotnet", "/usr/lib/dotnet/dotnet", "/usr/local/share/dotnet/dotnet", Path.Combine(home, ".dotnet", "dotnet")])
+        ReadOnlySpan<string> fallbacks = OperatingSystem.IsWindows()
+            ? [
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", executable),
+                Path.Combine(home, ".dotnet", executable),
+              ]
+            : [
+                "/usr/share/dotnet/dotnet",
+                "/usr/lib/dotnet/dotnet",
+                "/usr/local/share/dotnet/dotnet",
+                Path.Combine(home, ".dotnet", executable),
+              ];
+        foreach (var candidate in fallbacks)
         {
             if (File.Exists(candidate))
             {

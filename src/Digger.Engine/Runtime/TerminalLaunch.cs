@@ -40,8 +40,8 @@ public sealed class LaunchShimChannel : IDisposable
 
     public static LaunchShimChannel Create()
     {
-        // Unix socket paths are limited to ~100 bytes: keep it short and in the temp dir.
-        var path = Path.Combine(Path.GetTempPath(), $"digger-{Environment.ProcessId}-{Guid.NewGuid():N}"[..40] + ".sock");
+        // Unix socket paths are limited to ~100 bytes (108 on Windows/Linux, 104 on macOS): keep it short.
+        var path = Path.Combine(Path.GetTempPath(), $"d-{Environment.ProcessId}-{Guid.NewGuid():N}"[..24] + ".sock");
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
@@ -181,11 +181,25 @@ public static class LaunchShim
             return 1;
         }
 
+        var exitHandle = OperatingSystem.IsWindows() ? Kernel32.OpenProcessForExit((int)pid) : 0;
+
         writer.WriteLine($"pid {pid}");
         if (reader.ReadLine() != "resume")
         {
             // The adapter went away before the program started.
-            _ = Libc.kill((int)pid, Libc.SIGKILL);
+            if (OperatingSystem.IsWindows())
+            {
+                _ = Kernel32.TryKillProcess((int)pid);
+                if (Kernel32.IsValidHandle(exitHandle))
+                {
+                    _ = Kernel32.CloseHandle(exitHandle);
+                }
+            }
+            else
+            {
+                _ = Libc.kill((int)pid, Libc.SIGKILL);
+            }
+
             _ = DbgShim.CloseResumeHandle(resumeHandle);
             return 1;
         }
@@ -193,8 +207,16 @@ public static class LaunchShim
         HResults.Check(DbgShim.ResumeProcess(resumeHandle));
         _ = DbgShim.CloseResumeHandle(resumeHandle);
 
-        var exitCode = Libc.TryPeekExitCode((int)pid, out var code) ? code : 0;
-        _ = Libc.waitpid((int)pid, out _, Libc.WNOHANG);
+        int exitCode;
+        if (OperatingSystem.IsWindows())
+        {
+            exitCode = Kernel32.TryWaitForExitCode(exitHandle, out var code) ? code : 0;
+        }
+        else
+        {
+            exitCode = Libc.TryPeekExitCode((int)pid, out var code) ? code : 0;
+            _ = Libc.waitpid((int)pid, out _, Libc.WNOHANG);
+        }
         try
         {
             writer.WriteLine($"exit {exitCode}");

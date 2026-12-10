@@ -71,7 +71,10 @@ internal sealed record BoundBreakpoint(ICorDebugFunctionBreakpoint Native, Break
 /// </summary>
 public sealed class BreakpointManager(ModuleRegistry modules)
 {
-    private readonly Dictionary<string, List<UserBreakpoint>> _sourceBreakpoints = new(StringComparer.Ordinal);
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private readonly Dictionary<string, List<UserBreakpoint>> _sourceBreakpoints = new(PathComparer);
     private readonly List<UserBreakpoint> _functionBreakpoints = [];
     private readonly List<UserBreakpoint> _internalBreakpoints = [];
     private readonly Dictionary<BreakpointKey, List<UserBreakpoint>> _byLocation = [];
@@ -80,7 +83,8 @@ public sealed class BreakpointManager(ModuleRegistry modules)
     /// <summary>Replaces all breakpoints in <paramref name="path"/>. Unchanged lines keep their id and hit count.</summary>
     public List<UserBreakpoint> SetSourceBreakpoints(string path, IReadOnlyList<SourceBreakpointSpec> specs)
     {
-        var previous = _sourceBreakpoints.GetValueOrDefault(path) ?? [];
+        var key = NormalizePathKey(path);
+        var previous = _sourceBreakpoints.GetValueOrDefault(key) ?? [];
         var result = new List<UserBreakpoint>(specs.Count);
         foreach (var spec in specs)
         {
@@ -123,9 +127,12 @@ public sealed class BreakpointManager(ModuleRegistry modules)
             }
         }
 
-        _sourceBreakpoints[path] = result;
+        _sourceBreakpoints[key] = result;
         return result;
     }
+
+    private static string NormalizePathKey(string path) =>
+        OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
 
     public List<UserBreakpoint> SetFunctionBreakpoints(IReadOnlyList<FunctionBreakpointSpec> specs)
     {

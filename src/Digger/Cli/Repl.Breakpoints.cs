@@ -11,10 +11,16 @@ namespace Digger.Cli;
 
 internal sealed partial class Repl
 {
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     private readonly List<CliBreakpoint> _breakpoints = [];
     private readonly Dictionary<int, CliBreakpoint> _byEngineId = [];
-    private readonly HashSet<string> _knownSources = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string[]> _moduleSources = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _knownSources = new(PathComparer);
+    private readonly Dictionary<string, string[]> _moduleSources = new(PathComparer);
     private int _nextBreakpointId = 1;
 
     // Exception stops ('catch'): thrown ones are off by default, unhandled ones on.
@@ -152,8 +158,9 @@ internal sealed partial class Repl
         var wanted = spec.Replace('\\', '/');
         var matches = KnownSources()
             .Where(path => path.Replace('\\', '/') is var normalized
-                && (normalized == wanted || normalized.EndsWith("/" + wanted.TrimStart('.', '/'), StringComparison.Ordinal)))
-            .Distinct(StringComparer.Ordinal)
+                && (string.Equals(normalized, wanted, PathComparison)
+                    || normalized.EndsWith("/" + wanted.TrimStart('.', '/'), PathComparison)))
+            .Distinct(PathComparer)
             .ToList();
 
         return matches.Count switch
@@ -354,7 +361,7 @@ internal sealed partial class Repl
     {
         session.SetExceptionFilters(_catchThrown, _catchUnhandled, _catchFilter);
         _byEngineId.Clear();
-        foreach (var path in _breakpoints.Where(b => b.Path is not null).Select(b => b.Path!).Distinct(StringComparer.Ordinal).ToList())
+        foreach (var path in _breakpoints.Where(b => b.Path is not null).Select(b => b.Path!).Distinct(PathComparer).ToList())
         {
             SyncFile(session, path);
         }
@@ -367,7 +374,7 @@ internal sealed partial class Repl
 
     private void SyncFile(DebugSession session, string path)
     {
-        var active = _breakpoints.FindAll(b => b.Path == path && b.Enabled);
+        var active = _breakpoints.FindAll(b => string.Equals(b.Path, path, PathComparison) && b.Enabled);
         var specs = active.ConvertAll(b => new SourceBreakpointSpec(b.Line, Condition: b.Condition, HitCondition: b.HitCondition));
         Record(active, session.SetSourceBreakpoints(path, specs));
     }

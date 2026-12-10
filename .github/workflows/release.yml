@@ -70,6 +70,8 @@ jobs:
           - { rid: linux-arm64, os: ubuntu-22.04-arm }
           - { rid: osx-x64, os: macos-15-intel }
           - { rid: osx-arm64, os: macos-15 }
+          - { rid: win-x64, os: windows-2022 }
+          - { rid: win-arm64, os: windows-11-arm }
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -83,13 +85,21 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
       - name: Pack NativeAOT
+        shell: bash
         run: dotnet pack src/Digger -c Release -p:Version="$VERSION" -r "$RID"
       - name: End-to-end smoke test of the packed binary
+        shell: bash
         run: |
           dotnet build samples/HelloDebug
-          unzip -q "artifacts/package/release/Digger.Debugger.$RID.$VERSION.nupkg" -d "$RUNNER_TEMP/package"
-          chmod +x "$RUNNER_TEMP/package/tools/any/$RID/digger"
-          python3 tools/dap_smoke.py "$RUNNER_TEMP/package/tools/any/$RID/digger"
+          python_cmd="$(command -v python3 || command -v python)"
+          "$python_cmd" -m zipfile -e "artifacts/package/release/Digger.Debugger.$RID.$VERSION.nupkg" "$RUNNER_TEMP/package"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            binary="$RUNNER_TEMP/package/tools/any/$RID/digger.exe"
+          else
+            binary="$RUNNER_TEMP/package/tools/any/$RID/digger"
+            chmod +x "$binary"
+          fi
+          "$python_cmd" tools/dap_smoke.py "$binary"
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.rid }}

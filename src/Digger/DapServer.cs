@@ -518,7 +518,7 @@ internal sealed class DapServer : IDebuggerEvents, ITerminalHost, IDisposable
             var processPath = Environment.ProcessPath ?? "digger";
 
             // Framework-dependent runs via `dotnet digger.dll` need the dll as well.
-            return Path.GetFileNameWithoutExtension(processPath) == "dotnet"
+            return string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase)
                 ? [processPath, Path.Combine(AppContext.BaseDirectory, "digger.dll")]
                 : [processPath];
         }

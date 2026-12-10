@@ -11,17 +11,18 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DIGGER = next((a for a in sys.argv[1:] if not a.startswith("--")), os.path.join(ROOT, "artifacts/bin/Digger/debug/digger"))
+DEFAULT_DIGGER = os.path.join(ROOT, "artifacts", "bin", "Digger", "debug", "digger.exe" if sys.platform == "win32" else "digger")
+DIGGER = next((a for a in sys.argv[1:] if not a.startswith("--")), DEFAULT_DIGGER)
 VERBOSE = "--verbose" in sys.argv
-PROGRAM = "artifacts/bin/HelloDebug/debug/HelloDebug.dll"
-SOURCE = os.path.join(ROOT, "samples/HelloDebug/Program.cs")
+PROGRAM = os.path.join("artifacts", "bin", "HelloDebug", "debug", "HelloDebug.dll")
+SOURCE = os.path.join(ROOT, "samples", "HelloDebug", "Program.cs")
 failures = []
 # A private config directory: the user's saved config and history must not change the results.
 CONFIG_HOME = tempfile.mkdtemp(prefix="digger-cli-smoke-")
 
 
 def line_of(marker):
-    with open(SOURCE) as f:
+    with open(SOURCE, encoding="utf-8") as f:
         for number, text in enumerate(f, 1):
             if marker in text:
                 return number
@@ -31,7 +32,7 @@ def line_of(marker):
 def run(args, commands):
     env = dict(os.environ, NO_COLOR="1", XDG_CONFIG_HOME=CONFIG_HOME)
     result = subprocess.run([DIGGER, *args], input="\n".join(commands) + "\n", capture_output=True,
-                            text=True, cwd=ROOT, env=env, timeout=120)
+                            text=True, encoding="utf-8", errors="replace", cwd=ROOT, env=env, timeout=120)
     if VERBOSE:
         print(result.stdout, result.stderr)
     return result.stdout + result.stderr
@@ -113,14 +114,14 @@ expect("funcs -a searches the framework", out, "(digger) funcs -a ^System.Consol
 
 script = os.path.join(CONFIG_HOME, "commands.txt")
 transcript = os.path.join(CONFIG_HOME, "transcript.txt")
-with open(script, "w") as f:
+with open(script, "w", encoding="utf-8") as f:
     f.write("# a comment\nb Add\n")
 out = run(["exec", PROGRAM], ["config source-list-line-count 1", "config alias print pp", "config -save", f"source {script}",
                               f"transcript -t {transcript}", "c", "pp a + b", "transcript -off", "exit"])
 expect("config and alias", out, "Configuration saved to", "(digger) pp a + b\n10")
 expect("source runs a command file", out, "(digger) b Add\nBreakpoint 1 set at")
 expect("source-list-line-count", out, "    117:      private static int Add(int a, int b)\n=>  118:")
-with open(transcript) as f:
+with open(transcript, encoding="utf-8") as f:
     written = f.read()
 expect("transcript", written, "(digger) c\n> [Breakpoint 1] HelloDebug.Program.Add()", "(digger) pp a + b\n10\n")
 out = run(["exec", PROGRAM], ["config -list", "exit"])
@@ -160,8 +161,8 @@ expect("errors are reported", out, "No source file matches 'Nope.cs'", "is not a
 out = run(["debug", "samples/HelloDebug"], [f"b Program.cs:{step_into}", "c", "p number", "exit"])
 expect("debug builds and runs", out, "Build succeeded", f"[Breakpoint 1] HelloDebug.Program.Main()", "(digger) p number\n7")
 
-tests_source = os.path.join(ROOT, "samples/HelloTests/CalculatorTests.cs")
-with open(tests_source) as f:
+tests_source = os.path.join(ROOT, "samples", "HelloTests", "CalculatorTests.cs")
+with open(tests_source, encoding="utf-8") as f:
     in_divides = next(n for n, text in enumerate(f, 1) if "breakpoint in Divides" in text)
 out = run(["test", "samples/HelloTests", "--no-build", "--", "--filter-method", "*Divides"],
           ["next", f"b CalculatorTests.cs:{in_divides}", "c", "p dividend", "c", "p dividend", "clearall", "c", "exit"])

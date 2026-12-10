@@ -24,9 +24,15 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
 {
     private static readonly HttpClient Http = CreateClient();
 
-    private readonly List<(string From, string To)> _map = SortedMap(sourceFileMap);
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private readonly List<(string From, string To, string ToNormalized)> _map = SortedMap(sourceFileMap);
     private readonly Dictionary<(ulong Module, string Document), string> _resolved = [];
-    private readonly Dictionary<string, string> _localToDocument = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _localToDocument = new(PathComparer);
 
     public static string CacheDirectory { get; } = Path.Combine(
         Environment.GetEnvironmentVariable("XDG_CACHE_HOME") is { Length: > 0 } xdg
@@ -45,9 +51,9 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
 
         var resolved = ResolveCore(module, document);
         _resolved[key] = resolved;
-        if (!string.Equals(resolved, document, StringComparison.Ordinal))
+        if (!string.Equals(resolved, document, PathComparison))
         {
-            _localToDocument[resolved] = document;
+            _localToDocument[NormalizeSlashes(resolved)] = document;
         }
 
         return resolved;
@@ -56,16 +62,17 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
     /// <summary>Maps an editor path back to the path recorded in PDBs (for breakpoints).</summary>
     public string ToDocumentPath(string localPath)
     {
-        if (_localToDocument.TryGetValue(localPath, out var document))
+        var normalized = NormalizeSlashes(localPath);
+        if (_localToDocument.TryGetValue(normalized, out var document))
         {
             return document;
         }
 
-        foreach (var (from, to) in _map)
+        foreach (var (from, _, toNormalized) in _map)
         {
-            if (localPath.StartsWith(to, StringComparison.Ordinal))
+            if (normalized.StartsWith(toNormalized, PathComparison))
             {
-                return from + localPath[to.Length..];
+                return from + normalized[toNormalized.Length..];
             }
         }
 
@@ -125,16 +132,25 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
 
     private string MapToLocal(string document)
     {
-        foreach (var (from, to) in _map)
+        var normalized = NormalizeSlashes(document);
+        foreach (var (from, to, _) in _map)
         {
-            if (document.StartsWith(from, StringComparison.Ordinal))
+            if (normalized.StartsWith(from, PathComparison))
             {
-                return to + document[from.Length..];
+                var suffix = normalized[from.Length..];
+                if (Path.DirectorySeparatorChar != '/')
+                {
+                    suffix = suffix.Replace('/', Path.DirectorySeparatorChar);
+                }
+
+                return to + suffix;
             }
         }
 
         return document;
     }
+
+    private static string NormalizeSlashes(string path) => path.Replace('\\', '/');
 
     private static string CachePath(string kind, string identity, string fileName)
     {
@@ -142,12 +158,12 @@ public sealed class SourceResolver(IReadOnlyDictionary<string, string>? sourceFi
         return Path.Combine(CacheDirectory, "sources", kind, hash, fileName);
     }
 
-    private static List<(string, string)> SortedMap(IReadOnlyDictionary<string, string>? map)
+    private static List<(string, string, string)> SortedMap(IReadOnlyDictionary<string, string>? map)
     {
-        var result = new List<(string From, string To)>();
+        var result = new List<(string From, string To, string ToNormalized)>();
         foreach (var (from, to) in map ?? new Dictionary<string, string>(StringComparer.Ordinal))
         {
-            result.Add((from.Replace('\\', '/'), to));
+            result.Add((NormalizeSlashes(from), to, NormalizeSlashes(to)));
         }
 
         // Longest prefix first.

@@ -180,13 +180,14 @@ internal sealed unsafe class RuntimeLauncher : IDisposable
     }
 
     /// <summary>
-    /// Builds an environment block ("K=V\0K=V\0\0") over the current environment, in UTF-8:
-    /// dbgshim calls CreateProcessW without CREATE_UNICODE_ENVIRONMENT, so its PAL reads the
-    /// block as narrow strings (a UTF-16 block arrives as one-letter variables and nothing else).
+    /// Builds an environment block ("K=V\0K=V\0\0") over the current environment.
+    /// On Unix, dbgshim calls CreateProcessW without CREATE_UNICODE_ENVIRONMENT so its PAL
+    /// reads narrow UTF-8 strings; on Windows, keys are merged case-insensitively.
     /// </summary>
     internal static byte[] BuildEnvironmentBlock(IReadOnlyDictionary<string, string?> overrides)
     {
-        var merged = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var merged = new SortedDictionary<string, string>(comparer);
         foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
         {
             if (entry.Key is string key && entry.Value is string value)

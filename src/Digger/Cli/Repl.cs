@@ -83,7 +83,11 @@ internal sealed partial class Repl : IDisposable
     /// <summary>Runs the command loop until the user quits; returns the process exit code.</summary>
     public int Run(IReadOnlyList<string> initialCommands)
     {
-        if (!OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows())
+        {
+            Console.CancelKeyPress += OnCancelKeyPress;
+        }
+        else
         {
             _interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnInterrupt);
         }
@@ -238,10 +242,10 @@ internal sealed partial class Repl : IDisposable
             session.Dispose();
         });
 
-        if (terminate && processId > 0 && !OperatingSystem.IsWindows())
+        if (terminate && processId > 0)
         {
             // Let the old process go away before a new one starts writing to the terminal.
-            for (var i = 0; i < 50 && Libc.kill(processId, 0) == 0; i++)
+            for (var i = 0; i < 50 && IsProcessAlive(processId); i++)
             {
                 Thread.Sleep(20);
             }
@@ -343,10 +347,24 @@ internal sealed partial class Repl : IDisposable
         _frameIndex = 0;
     }
 
+    private static bool IsProcessAlive(int processId) =>
+        OperatingSystem.IsWindows() ? Kernel32.IsProcessRunning(processId) : Libc.kill(processId, 0) == 0;
+
     /// <summary>Ctrl-C pauses a running debuggee; at the prompt the line editor handles it.</summary>
     private void OnInterrupt(PosixSignalContext context)
     {
         context.Cancel = true;
+        HandleInterrupt();
+    }
+
+    private void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
+    {
+        e.Cancel = true;
+        HandleInterrupt();
+    }
+
+    private void HandleInterrupt()
+    {
         if (_calling && _session is { } calling)
         {
             Console.WriteLine();
@@ -504,6 +522,11 @@ internal sealed partial class Repl : IDisposable
 
     public void Dispose()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            Console.CancelKeyPress -= OnCancelKeyPress;
+        }
+
         _interrupt?.Dispose();
         StopTranscript();
         EndSession(terminate: !IsAttach); // disposes the session

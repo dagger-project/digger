@@ -244,10 +244,10 @@ def symbol_server_and_source_link():
     frames = client.request("stackTrace", {"threadId": stopped["body"]["threadId"], "levels": 20}, timeout=120)["body"]["stackFrames"]
     package = next((f for f in frames if f["name"].startswith("Microsoft.Extensions.Primitives.")), None)
     path = (package or {}).get("source", {}).get("path")
-    check(path is not None and "/.cache/digger/sources/" in path and os.path.exists(path),
+    check(path is not None and "/.cache/digger/sources/" in path.replace("\\", "/") and os.path.exists(path),
           f"package frame has source via symbol server + Source Link ({(package or {}).get('name')}: {path})")
     if path:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             check("namespace Microsoft.Extensions.Primitives" in f.read(), "downloaded file is the real source")
     finish(client)
 
@@ -269,8 +269,8 @@ def source_file_map():
     stopped = client.wait_event("stopped")
     frame, _ = smoke.top_frame(client, stopped["body"]["threadId"])
     check(stopped["body"]["reason"] == "breakpoint", "breakpoint set on the mapped path binds")
-    check(frame["source"]["path"] == mapped, f"stack frame reports the mapped path ({frame['source']['path']})")
-    check(response["body"]["breakpoints"][0].get("source", {}).get("path") == mapped, "breakpoint reported with the editor's path")
+    check(os.path.normcase(frame["source"]["path"]) == os.path.normcase(mapped), f"stack frame reports the mapped path ({frame['source']['path']})")
+    check(os.path.normcase(response["body"]["breakpoints"][0].get("source", {}).get("path", "")) == os.path.normcase(mapped), "breakpoint reported with the editor's path")
     finish(client)
     shutil.rmtree(mapped_root)
 

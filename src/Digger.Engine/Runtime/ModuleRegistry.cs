@@ -63,11 +63,12 @@ public sealed class ModuleRegistry : IDisposable
 
     public LoadedModule? FindByPath(string path)
     {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         lock (_gate)
         {
             foreach (var module in _modules.Values)
             {
-                if (string.Equals(module.Path, path, StringComparison.Ordinal))
+                if (string.Equals(module.Path, path, comparison))
                 {
                     return module;
                 }

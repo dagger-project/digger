@@ -80,9 +80,10 @@ until that callback returns, so the session attaches synchronously inside it
 (`EngineDispatcher.Invoke`). Attach uses `EnumerateCLRs` → `CreateVersionStringFromModule` →
 `CreateDebuggingInterfaceFromVersionEx`; the runtime then replays "fake" load events.
 
-**Stdio**: the debuggee inherits digger's fds 0/1/2, which carry the protocol. At startup the
-protocol is moved to private close-on-exec descriptors, fd 0 becomes `/dev/null`, and fds
-1/2 become pipes that are pumped into DAP `output` events.
+**Stdio**: the debuggee inherits digger's standard handles (fds 0/1/2 on Unix, Win32 standard
+handles on Windows), which carry the protocol. At startup the protocol is moved to private
+non-inheritable handles, stdin becomes `/dev/null` (or `NUL`), and stdout/stderr become pipes
+that are pumped into DAP `output` events.
 
 **Terminal launch** (`"console": "integratedTerminal"`, `Runtime/TerminalLaunch.cs`): the
 adapter asks the editor (DAP `runInTerminal`) to run `digger --launch-shim=<socket> -- <program>`.
@@ -91,9 +92,11 @@ its pid over a Unix socket. The adapter registers for runtime startup on that pi
 does not require the debuggee to be its child), tells the shim to resume at
 `configurationDone`, and the shim relays the exit code when the program ends.
 
-**Exit codes**: the PAL inside mscordbi reaps the child to notice its exit, so `waitpid`
-after `ExitProcess` finds nothing. A watcher thread blocks in `waitid(WEXITED | WNOWAIT)`,
-which sees the status without consuming it.
+**Exit codes**: on Unix, the PAL inside mscordbi reaps the child to notice its exit, so
+`waitpid` after `ExitProcess` finds nothing; a watcher thread blocks in
+`waitid(WEXITED | WNOWAIT)`, which sees the status without consuming it. On Windows, a
+process handle opened while the debuggee is suspended waits via `WaitForSingleObject` and
+reads `GetExitCodeProcess`.
 
 ## Symbols
 
